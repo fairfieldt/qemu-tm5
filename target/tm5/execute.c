@@ -18,6 +18,8 @@ typedef struct Delta {
     uint32_t r[64], flags, pc, addr, value;
     uint64_t writes;
     bool store;
+    bool link_valid;
+    uint32_t link;
 } Delta;
 
 static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
@@ -35,7 +37,13 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
             first = false;
         }
     }
-    printf("},\"ram\":\"");
+    printf("},\"link\":");
+    if (s->link_valid) {
+        printf("%u", s->link);
+    } else {
+        printf("null");
+    }
+    printf(",\"ram\":\"");
     for (i = 0; i < s->data_len; i++) {
         printf("%02x", s->data[i]);
     }
@@ -71,6 +79,23 @@ static void put(CPUTM5State *s, Delta *t, unsigned r, uint32_t v)
     t->r[r] = v;
 }
 
+static uint32_t read_link(CPUTM5State *s)
+{
+    if (!s->link_valid) {
+        finish(s, "uninitialized-link", 2);
+    }
+    return s->link;
+}
+
+static void write_link(CPUTM5State *s, Delta *t, uint32_t value)
+{
+    if (t->link_valid) {
+        finish(s, "link-collision", 2);
+    }
+    t->link_valid = true;
+    t->link = value;
+}
+
 static void compare(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b)
 {
     uint32_t v = a - b;
@@ -92,15 +117,15 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
     uint32_t a, b, v;
     uint32_t imm = (int8_t)w;
 
-    if (w == NOP) {
+    if (w == NOP || w == 0x14800003 || w == 0x118fffff) {
         return;
     }
     if (slot1 && (w & 0xfff03fff) == 0x46003a03) {
-        put(s, t, d, reg(s, 58));
+        put(s, t, d, read_link(s));
         return;
     }
     if (slot1 && (w & ~0xfcU) == 0x46803a03) {
-        put(s, t, 58, reg(s, y));
+        write_link(s, t, reg(s, y));
         return;
     }
     if (slot1 && (op == 0x4e0 || op == 0x560 || op == 0x5e0 ||
@@ -109,6 +134,8 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
     }
     switch (op) {
     case 0x100:
+    case 0x110:
+    case 0x118:
     case 0x120:
     case 0x130:
     case 0x138:
@@ -116,12 +143,17 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         if ((w & 3) != 3) {
             finish(s, "unknown-alu", 2);
         }
+        if (op == 0x118 && x == y) {
+            v = 0;
+            break;
+        }
         a = reg(s, x);
         b = reg(s, y);
         if (op == 0x170) {
             compare(s, t, a, b);
         }
-        v = op == 0x100 ? a + b : op == 0x120 ? a & b :
+        v = op == 0x110 ? a & ~b : op == 0x118 ? a ^ b :
+            op == 0x100 ? a + b : op == 0x120 ? a & b :
             op == 0x138 ? a | b : a - b;
         break;
     case 0x103:
@@ -137,6 +169,12 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
     case 0x13b:
         v = reg(s, x) | imm;
         break;
+    case 0x137:
+        if (d != 62) {
+            finish(s, "unknown-alu", 2);
+        }
+        imm = w & 255;
+        /* fall through */
     case 0x173:
         a = reg(s, x);
         compare(s, t, a, imm);
@@ -144,17 +182,19 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         break;
     case 0x093:
     case 0x09b:
+    case 0x0a3:
         if (imm > 31) {
             finish(s, "unknown-alu", 2);
         }
         a = reg(s, x);
-        v = op == 0x093 ? a << imm : a >> imm;
+        v = op == 0x0a3 ? (a << imm) | (a >> ((32 - imm) & 31)) :
+            op == 0x093 ? a << imm : a >> imm;
         break;
     case 0x183:
     case 0x1a3:
     case 0x1bb:
     case 0x1f3:
-        if (!*has_literal || slot1 || (w & 255) || (op == 0x1bb && x != 63)) {
+        if (!*has_literal || slot1 || (w & 255)) {
             finish(s, "unknown-alu", 2);
         }
         *has_literal = false;
@@ -238,11 +278,12 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     bool take, lt;
 
     if (w == 0 || w == 0x02000000) {
-        target = reg(s, 58);
+        target = read_link(s);
         if (target & 7) {
             finish(s, "pc-alignment", 2);
         }
-    } else if ((w >> 29) == 5 && !(w & 0x01800000)) {
+    } else if (((w >> 29) == 5 || (w >> 23) == 0x1d8) &&
+               !(w & 0x01800000)) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
@@ -277,7 +318,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         finish(s, "unknown-branch", 2);
     }
     if (w & 0x02000000) {
-        put(s, t, 58, t->pc);
+        write_link(s, t, t->pc);
     }
     t->pc = target;
 }
@@ -318,6 +359,10 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         }
     }
     s->initialized |= t.writes;
+    if (t.link_valid) {
+        s->link = t.link;
+        s->link_valid = true;
+    }
     s->pc = t.pc;
     s->steps++;
     if (t.flags) {

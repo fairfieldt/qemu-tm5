@@ -15,6 +15,8 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 typedef struct CPUArchState {
     uint32_t pc, r[64], flags, steps, commits;
     uint64_t initialized;
+    uint32_t link;
+    bool link_valid;
     uint32_t pending, addr[TM5_STORES], value[TM5_STORES];
     uint32_t start, end, stop, budget;
     uint32_t rom_base, rom_len, data_base, data_len;
