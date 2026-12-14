@@ -19,6 +19,7 @@ subdir('s390x')
 subdir('sh4')
 subdir('sparc')
 subdir('sparc64')
+subdir('tm5')
 subdir('tricore')
 subdir('xtensa')
 

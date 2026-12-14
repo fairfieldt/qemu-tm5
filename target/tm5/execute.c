@@ -1,0 +1,346 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Recovered TM5 integer bundles. Evaluate against old state before publication. */
+#include "qemu/osdep.h"
+#include "qemu/bswap.h"
+#include "cpu.h"
+#include "exec/helper-proto.h"
+#include "accel/tcg/cpu-loop.h"
+#include "system/runstate.h"
+
+#define NOP 0x14b00000
+#define VALID 16
+#define Z 1
+#define S 2
+#define C 4
+#define O 8
+
+typedef struct Delta {
+    uint32_t r[64], flags, pc, addr, value;
+    uint64_t writes;
+    bool store;
+} Delta;
+
+static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
+{
+    CPUState *cs = env_cpu(s);
+    bool first = true;
+    int i;
+
+    printf("{\"stop\":\"%s\",\"pc\":%u,\"bundles\":%u,\"commits\":%u,"
+           "\"pending\":%u,\"flags\":%u,\"regs\":{",
+           reason, s->pc, s->steps, s->commits, s->pending, s->flags);
+    for (i = 0; i < 62; i++) {
+        if (s->initialized & (1ULL << i)) {
+            printf("%s\"%d\":%u", first ? "" : ",", i, s->r[i]);
+            first = false;
+        }
+    }
+    printf("},\"ram\":\"");
+    for (i = 0; i < s->data_len; i++) {
+        printf("%02x", s->data[i]);
+    }
+    printf("\"}\n");
+    fflush(stdout);
+    cs->halted = true;
+    cs->exception_index = EXCP_HLT;
+    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
+                                            status);
+    cpu_loop_exit(cs);
+}
+
+static uint32_t reg(CPUTM5State *s, unsigned r)
+{
+    if (r == 63) {
+        return 0;
+    }
+    if (!(s->initialized & (1ULL << r))) {
+        finish(s, "uninitialized-register", 2);
+    }
+    return s->r[r];
+}
+
+static void put(CPUTM5State *s, Delta *t, unsigned r, uint32_t v)
+{
+    if (r == 62) {
+        return;
+    }
+    if (r == 63 || (t->writes & (1ULL << r))) {
+        finish(s, "destination", 2);
+    }
+    t->writes |= 1ULL << r;
+    t->r[r] = v;
+}
+
+static void compare(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b)
+{
+    uint32_t v = a - b;
+
+    if (t->flags) {
+        finish(s, "flags-collision", 2);
+    }
+    t->flags = VALID | (!v ? Z : 0) | (v >> 31 ? S : 0) | (a < b ? C : 0)
+               | (((a ^ b) & (a ^ v)) >> 31 ? O : 0);
+}
+
+static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
+                bool *has_literal, uint32_t literal)
+{
+    unsigned op = w >> 20;
+    unsigned d = (w >> 14) & 63;
+    unsigned x = (w >> 8) & 63;
+    unsigned y = (w >> 2) & 63;
+    uint32_t a, b, v;
+    uint32_t imm = (int8_t)w;
+
+    if (w == NOP) {
+        return;
+    }
+    if (slot1 && (w & 0xfff03fff) == 0x46003a03) {
+        put(s, t, d, reg(s, 58));
+        return;
+    }
+    if (slot1 && (w & ~0xfcU) == 0x46803a03) {
+        put(s, t, 58, reg(s, y));
+        return;
+    }
+    if (slot1 && (op == 0x4e0 || op == 0x560 || op == 0x5e0 ||
+                  op == 0x4e8 || op == 0x568 || op == 0x5e8)) {
+        finish(s, "unmodeled-csr", 2);
+    }
+    switch (op) {
+    case 0x100:
+    case 0x120:
+    case 0x130:
+    case 0x138:
+    case 0x170:
+        if ((w & 3) != 3) {
+            finish(s, "unknown-alu", 2);
+        }
+        a = reg(s, x);
+        b = reg(s, y);
+        if (op == 0x170) {
+            compare(s, t, a, b);
+        }
+        v = op == 0x100 ? a + b : op == 0x120 ? a & b :
+            op == 0x138 ? a | b : a - b;
+        break;
+    case 0x103:
+        v = reg(s, x) + imm;
+        break;
+    case 0x123:
+    case 0x163:
+        v = reg(s, x) & imm;
+        if (op == 0x163) {
+            compare(s, t, v, 0);
+        }
+        break;
+    case 0x13b:
+        v = reg(s, x) | imm;
+        break;
+    case 0x173:
+        a = reg(s, x);
+        compare(s, t, a, imm);
+        v = a - imm;
+        break;
+    case 0x093:
+    case 0x09b:
+        if (imm > 31) {
+            finish(s, "unknown-alu", 2);
+        }
+        a = reg(s, x);
+        v = op == 0x093 ? a << imm : a >> imm;
+        break;
+    case 0x183:
+    case 0x1a3:
+    case 0x1bb:
+    case 0x1f3:
+        if (!*has_literal || slot1 || (w & 255) || (op == 0x1bb && x != 63)) {
+            finish(s, "unknown-alu", 2);
+        }
+        *has_literal = false;
+        a = reg(s, x);
+        if (op == 0x1f3) {
+            compare(s, t, a, literal);
+        }
+        v = op == 0x183 ? a + literal : op == 0x1a3 ? a & literal :
+            op == 0x1bb ? a | literal : a - literal;
+        break;
+    case 0x139:
+        if ((w & 0x3fff) != 0x3fff) {
+            finish(s, "unknown-alu", 2);
+        }
+        v = UINT32_MAX;
+        break;
+    default:
+        finish(s, "unknown-alu", 2);
+    }
+    put(s, t, d, v);
+}
+
+static void lsu(CPUTM5State *s, Delta *t, uint32_t w)
+{
+    unsigned op = w >> 20;
+    unsigned d = (w >> 14) & 63;
+    unsigned x = (w >> 8) & 63;
+    unsigned y = (w >> 2) & 63;
+    uint32_t addr, off, v;
+    int i;
+
+    if (w == 0x03b00600) {
+        return;
+    }
+    if ((op != 0x40 && op != 0x50 && op != 0x44) || (w & 3) != 3) {
+        finish(s, "unknown-lsu", 2);
+    }
+    addr = reg(s, y);
+    if (addr & 3) {
+        finish(s, "alignment", 2);
+    }
+    if (op == 0x40 && (x == 1 || x == 17)) {
+        off = addr - s->rom_base;
+        if (off >= s->rom_len) {
+            finish(s, "unmapped", 2);
+        }
+        put(s, t, d, ldl_le_p(s->rom + off));
+        return;
+    }
+    if (!((op == 0x50 && (x == 4 || x == 20)) ||
+          (op == 0x44 && (d == 12 || d == 28)))) {
+        finish(s, "memory-space", 2);
+    }
+    off = addr - s->data_base;
+    if (off >= s->data_len) {
+        finish(s, "unmapped", 2);
+    }
+    if (op == 0x44) {
+        if (s->pending == TM5_STORES) {
+            finish(s, "store-limit", 2);
+        }
+        t->store = true;
+        t->addr = off;
+        t->value = reg(s, x);
+    } else {
+        v = ldl_le_p(s->data + off);
+        for (i = s->pending; i > 0; i--) {
+            if (s->addr[i - 1] == off) {
+                v = s->value[i - 1];
+                break;
+            }
+        }
+        put(s, t, d, v);
+    }
+}
+
+static void branch(CPUTM5State *s, Delta *t, uint32_t w)
+{
+    uint32_t target = (w & 0x7fffff) << 3;
+    unsigned cc = (w >> 25) & 15;
+    bool take, lt;
+
+    if (w == 0 || w == 0x02000000) {
+        target = reg(s, 58);
+        if (target & 7) {
+            finish(s, "pc-alignment", 2);
+        }
+    } else if ((w >> 29) == 5 && !(w & 0x01800000)) {
+        if (!(s->flags & VALID)) {
+            finish(s, "uninitialized-flags", 2);
+        }
+        lt = !!(s->flags & O) != !!(s->flags & S);
+        switch (cc & ~1) {
+        case 2:
+            take = s->flags & C;
+            break;
+        case 4:
+            take = s->flags & Z;
+            break;
+        case 6:
+            take = s->flags & (C | Z);
+            break;
+        case 8:
+            take = s->flags & S;
+            break;
+        case 12:
+            take = lt;
+            break;
+        case 14:
+            take = lt || (s->flags & Z);
+            break;
+        default:
+            finish(s, "condition", 2);
+        }
+        if (take != !!(cc & 1)) {
+            t->pc = target;
+        }
+        return;
+    } else if ((w >> 23) != 0x100 && (w >> 23) != 0x104) {
+        finish(s, "unknown-branch", 2);
+    }
+    if (w & 0x02000000) {
+        put(s, t, 58, t->pc);
+    }
+    t->pc = target;
+}
+
+void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    int form = (b >> 29) & 3;
+    bool commit = (form == 0 ? d : b) >> 31;
+    bool literal = (form == 0 && !(b >> 31)) ||
+                   (form == 2 && ((b >> 20) & 0x187) == 0x183);
+    bool second = form != 3 && !(form == 2 && literal);
+    Delta t = { .pc = s->pc + (form == 0 ? 16 : 8) };
+    int i;
+
+    if (s->pc < s->start || t.pc > s->end) {
+        finish(s, "unmapped", 2);
+    }
+    if (form != 1) {
+        alu(s, &t, b & 0x1fffffff, false, &literal, a);
+    }
+    if (second) {
+        alu(s, &t, form ? a : c, true, &literal, 0);
+    }
+    if (literal && a != NOP) {
+        finish(s, "unconsumed-literal", 2);
+    }
+    if (form == 0 || form == 1) {
+        lsu(s, &t, form ? b & 0x1fffffff : d & 0x7fffffff);
+    }
+    if (form == 3 || (form == 0 && (b >> 31))) {
+        branch(s, &t, a);
+    }
+
+    /* No effect is published before all slots have succeeded. */
+    for (i = 0; i < 62; i++) {
+        if (t.writes & (1ULL << i)) {
+            s->r[i] = t.r[i];
+        }
+    }
+    s->initialized |= t.writes;
+    s->pc = t.pc;
+    s->steps++;
+    if (t.flags) {
+        s->flags = t.flags;
+    }
+    if (t.store) {
+        s->addr[s->pending] = t.addr;
+        s->value[s->pending++] = t.value;
+    }
+    if (commit) {
+        for (i = 0; i < s->pending; i++) {
+            stl_le_p(s->data + s->addr[i], s->value[i]);
+        }
+        s->pending = 0;
+        s->commits++;
+    }
+    if (s->pc == s->stop) {
+        finish(s, "boundary", 0);
+    }
+    if (s->steps >= s->budget) {
+        finish(s, "budget", 2);
+    }
+    if (s->pc < s->start || s->pc >= s->end) {
+        finish(s, "unmapped", 2);
+    }
+}
