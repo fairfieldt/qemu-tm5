@@ -32,7 +32,7 @@ typedef struct Delta {
     uint32_t link;
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
-    uint32_t csr_value, guest, width, fetched, mem_k;
+    uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
     uint64_t local_value;
     bool out8, in8;
     uint8_t rtc;
@@ -439,7 +439,14 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         if (target & 7) {
             finish(s, "pc-alignment", 2);
         }
-    } else if (s->sony && s->pc >= 0x300000 && s->pc < 0x304000 &&
+    } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
+               (w & 0xff800000) == 0xe9000000) {
+        if (sony_condition(s, 4)) {
+            t->from = true;
+            t->pc = target;
+        }
+        return;
+    } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
                (w & 0xff800000) == 0xa9000000) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
@@ -503,16 +510,17 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
                                   ((b >> 20) & 0x1ff) == 0x1e2));
     bool second = form != 3 && !(form == 2 && literal);
     Delta t = { .pc = s->pc + (form == 0 ? 16 : 8),
-                .mem_k = form <= 1 ? ((form ? b : d) & 3) : 0 };
+                .mem_k = form <= 1 ? ((form ? b : d) & 3) : 0,
+                .mem_atom = form <= 1 ? (form ? b : d) : 0 };
     int i;
 
     if (s->pc < s->start || t.pc > s->end) {
         finish(s, "unmapped", 2);
     }
     if (s->sony && t.pc > SONY_IRAM + 0x2000 &&
-        (s->pc < 0x300000 ||
-         !s->sony->published[(s->pc - 0x300000) / 32] ||
-         !s->sony->published[(t.pc - 1 - 0x300000) / 32])) {
+        (s->pc < SONY_POOL_BASE ||
+         !s->sony->published[(s->pc - SONY_POOL_BASE) / 32] ||
+         !s->sony->published[(t.pc - 1 - SONY_POOL_BASE) / 32])) {
         finish(s, "uninstalled-code", 2);
     }
     if (form != 1) {
@@ -522,7 +530,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         alu(s, &t, form ? a : c, true, &literal, 0);
     }
     if (literal && a != NOP && (!s->sony || a) &&
-        !(s->sony && s->pc >= 0x300000 && s->pc < 0x304000 && a == 0xdeadbabe)) {
+        !(s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END && a == 0xdeadbabe)) {
         finish(s, "unconsumed-literal", 2);
     }
     if (form == 0 || form == 1) {

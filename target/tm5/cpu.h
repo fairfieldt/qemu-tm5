@@ -14,10 +14,13 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 #define SONY_IRAM 0x1c0000
 #define SONY_CMS 0x8e000
 #define SONY_LENGTH 0x11c821
+#define SONY_POOL_PAGES 64U
+#define SONY_POOL_END 0x304000U
+#define SONY_POOL_BASE (SONY_POOL_END - SONY_POOL_PAGES * 4096U)
 
 typedef struct SonyTM5 {
     uint8_t *code;
-    bool published[0x4000 / 32];
+    bool published[SONY_POOL_PAGES * 4096 / 32];
     uint32_t clock_origin;
     GHashTable *tags;
     uint8_t pmu[256], isa[256];

@@ -36,9 +36,9 @@ static void vaio_init(MachineState *ms)
     s->sony = g_new0(SonyTM5, 1);
     s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
     s->start = SONY_CMS;
-    s->end = 0x304000;
+    s->end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 500000;
+    s->budget = 2000000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 0x34c208;
