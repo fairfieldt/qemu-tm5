@@ -21,6 +21,7 @@ typedef struct Delta {
     uint32_t r[64], flags, pc, addr, value;
     uint64_t writes;
     bool store, store64;
+    bool guest_store;
     uint32_t high;
     uint32_t publish;
     uint32_t tag_address, tag_value;
@@ -35,6 +36,8 @@ typedef struct Delta {
     bool csr_write, local_write, fetch, divide;
     bool wide_out, config_read, config_write;
     bool dram_read, dram_write;
+    bool descriptor_read, descriptor_load;
+    uint32_t descriptor_low;
     uint64_t dram_value;
     uint32_t idle, iram_index, iram_base, iram_length;
     uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
@@ -81,6 +84,8 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
             printf("%02x", s->data[0x256318 + i]);
         }
         printf("\"");
+        printf(",\"segment_limits\":[%u,%u,%u,%u,%u,%u]",
+               v->csr[24], v->csr[25], v->csr[26], v->csr[27], v->csr[28], v->csr[29]);
         printf(",\"profile_remaining\":%u,\"cache_state\":[%u,%u,%u,%u]",
                v->local[0x65], v->s49, v->control, v->cfg[0x92], v->cache_queries);
         printf(",\"pit\":[%u,%u,%u],\"attributes\":[%u,%u],\"host\":\"",
@@ -656,7 +661,12 @@ publish:
     }
     if (commit) {
         for (i = 0; i < s->pending; i++) {
-            stl_le_p(s->data + s->addr[i], s->value[i]);
+            if (s->sony && (s->addr[i] & 0x80000000U)) {
+                g_hash_table_insert(s->sony->guest_words, GUINT_TO_POINTER(s->addr[i]),
+                                    GUINT_TO_POINTER(s->value[i]));
+            } else {
+                stl_le_p(s->data + s->addr[i], s->value[i]);
+            }
         }
         s->pending = 0;
         s->commits++;

@@ -2,6 +2,9 @@
 #ifndef HW_VAIO_H
 #define HW_VAIO_H
 
+/* G E09A5..E0D87 probes the first page at these two offsets. */
+static const uint32_t vaio_geometry_alias[] = { 32U << 20, 128U << 20 };
+
 /* PM 40..47. Synchronous byte protocol used by the two Sony machines. */
 static inline void vaio_pm_store(uint8_t *pm, uint8_t *eeprom, unsigned addr,
                                  uint64_t val, unsigned size)

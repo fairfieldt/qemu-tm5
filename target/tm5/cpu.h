@@ -34,11 +34,14 @@ typedef struct SonyTM5 {
     uint32_t remap_reads, remap_writes;
     bool config_override;
     GHashTable *tags;
+    GHashTable *guest_words;
     uint8_t pmu[256], isa[256];
     uint8_t pm[256], eeprom[256];
     bool pmu_valid[256], isa_valid[256];
     uint32_t dispatch;
     uint32_t ext[64];
+    uint64_t descriptor;
+    uint32_t descriptor_address;
     uint32_t special[64], extra[64];
     bool special_valid[64], extra_valid[64];
     /* Snapshot for the speculative interval at IRAM+8b8. */

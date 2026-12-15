@@ -262,12 +262,12 @@ static void vaio_pc_init(MachineState *machine)
             VaioPCI *v = (VaioPCI *)mem;
 
             mem->config_write = vaio_mem_write;
-            for (unsigned i = 0; i < 2; i++) {
+            for (unsigned i = 0; i < ARRAY_SIZE(vaio_geometry_alias); i++) {
                 memory_region_init_alias(&v->probe[i], OBJECT(mem), "vaio.geometry",
                                          machine->ram, 0, 4096);
                 memory_region_set_enabled(&v->probe[i], false);
                 memory_region_add_subregion_overlap(get_system_memory(),
-                    (32 * MiB) << (2 * i), &v->probe[i], 3);
+                    vaio_geometry_alias[i], &v->probe[i], 3);
             }
         }
     }
