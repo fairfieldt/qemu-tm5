@@ -24,7 +24,7 @@ typedef struct Delta {
     uint32_t high;
     uint32_t publish;
     uint32_t tag_address, tag_value;
-    bool tag_write;
+    bool tag_write, tag_clear;
     uint32_t pci_address, pci_value;
     uint8_t pci_enable;
     bool pci_write;
@@ -72,6 +72,15 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
     if (s->sony) {
         SonyTM5 *v = s->sony;
 
+        printf(",\"cpuid_tm\":\"");
+        for (i = 0; i < 32; i++) {
+            printf("%02x", s->data[0x183a40 + i]);
+        }
+        printf("\",\"arena\":\"");
+        for (i = 0; i < 16; i++) {
+            printf("%02x", s->data[0x256318 + i]);
+        }
+        printf("\"");
         printf(",\"profile_remaining\":%u,\"cache_state\":[%u,%u,%u,%u]",
                v->local[0x65], v->s49, v->control, v->cfg[0x92], v->cache_queries);
         printf(",\"pit\":[%u,%u,%u],\"attributes\":[%u,%u],\"host\":\"",

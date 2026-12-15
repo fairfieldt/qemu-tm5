@@ -25,6 +25,8 @@ typedef struct SonyTM5 {
     uint32_t clock_origin, cache_queries, clock_offset;
     uint64_t idle;
     uint32_t s48, s56;
+    uint32_t bounds[2];
+    bool arena;
     uint32_t iram_base, iram_length, iram_cursor;
     uint8_t *remap;
     uint32_t remap_reads, remap_writes;
@@ -34,6 +36,8 @@ typedef struct SonyTM5 {
     bool pmu_valid[256], isa_valid[256];
     uint32_t dispatch;
     uint32_t ext[64];
+    uint32_t special[64], extra[64];
+    bool special_valid[64], extra_valid[64];
     /* Snapshot for the speculative interval at IRAM+8b8. */
     struct {
         uint32_t r[64], flags, link, count;
@@ -43,7 +47,7 @@ typedef struct SonyTM5 {
     bool dispatch_valid;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;
     uint32_t dynamic, mode, cfg[256], access[2], s49;
-    uint32_t config[4]; /* Space 6 dwords 045c, 047c, 049c and 04bc. */
+    uint32_t config[6]; /* 045c, 047c, 049c, 04bc, then identity 043c and 041c. */
     bool cfg_valid[256];
     uint32_t scratch[256];
     uint64_t wide[64];
