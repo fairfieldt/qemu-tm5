@@ -569,15 +569,6 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = target;
         }
         return;
-    } else if (s->sony && (w >> 23) == 0x110 && s->pc >= s->sony->pool_base &&
-               target < s->sony->pool_end &&
-               (target == s->pc + 40 || target == s->pc + 48) &&
-               ldl_le_p(s->sony->code + target - 8) == 0x81016a2e &&
-               (ldl_le_p(s->sony->code + target - 4) >> 20) == 0x66b) {
-        /* Generated crossing-page side exit. Match the paired page check. */
-        if ((reg(s, 32) >> 12) != (ldl_le_p(s->sony->code + target - 4) & 0xfffff)) {
-            return;
-        }
     } else if ((w >> 23) != 0x100 && (w >> 23) != 0x104 &&
                !(s->sony && ((w >> 23) == 0x102 || (w >> 23) == 0x106))) {
         finish(s, "unknown-branch", 2);
@@ -631,11 +622,24 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
          reg(s, 34) != 0x100000 || reg(s, 49) != 0x100010)) {
         finish(s, "dram-profile", 2);
     }
-    if (s->sony && s->pc == 0xa2760 && a == 0x45000000 && b == 0x4207a4ff && reg(s, 36)) {
+    /* In this generated block the two stores have been forwarded into
+     * later compares. Retry non-RAM access under the CMS interpreter.
+     * The exact hardware event number is inferred from the output path. */
+    bool unassigned = s->sony && a == 0x134f8003 && b == 0x34400073 &&
+                      reg(s, 28) == (VAIO_TOM << 16) &&
+                      sony_unassigned_probe(s, reg(s, 28), 4);
+    if (unassigned || (s->sony && s->pc == 0xa2760 && a == 0x45000000 &&
+                       b == 0x4207a4ff && reg(s, 36))) {
         SonyTM5 *v = s->sony;
-        uint32_t from = reg(s, 36);
+        uint32_t from = unassigned ? s->pc : reg(s, 36);
+        if (unassigned && (v->output.ip + 8 != from ||
+                           reg(s, 7) != reg(s, 28) || reg(s, 10) ||
+                           reg(s, 26) != reg(s, 28) + 4 || reg(s, 11) != 0x70d90 ||
+                           reg(s, 8) != 0x566a || v->output.from != v->csr[59])) {
+            finish(s, "memory-probe-context", 2);
+        }
         if (s->pending || v->mode != 0x1ffd || v->local[0xa4] != v->ext[48] ||
-            from < v->pool_base || from >= v->pool_end || from != v->csr[59] ||
+            from < v->pool_base || from >= v->pool_end || (!unassigned && from != v->csr[59]) ||
             v->output.ip > from || from - v->output.ip > 256) {
             finish(s, "output-context", 2);
         }

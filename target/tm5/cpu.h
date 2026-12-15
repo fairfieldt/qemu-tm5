@@ -73,6 +73,8 @@ typedef struct SonyTM5 {
     bool intr;
     bool smi;
     uint8_t smi_command;
+    bool send_f1;
+    bool f1_down;
     PCIBus *pci;
     AddressSpace *pci_mem;
     uint16_t fp_control;

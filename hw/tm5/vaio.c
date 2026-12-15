@@ -3,6 +3,7 @@
 #include "qemu/osdep.h"
 #include <zlib.h>
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
@@ -23,7 +24,35 @@ typedef struct {
     MachineState parent_obj;
     uint32_t config[6];
     unsigned supplied;
+    uint32_t bundle_limit;
+    bool send_f1;
 } SonyMachineState;
+
+static bool get_send_f1(Object *obj, Error **errp)
+{
+    return ((SonyMachineState *)obj)->send_f1;
+}
+
+static void set_send_f1(Object *obj, bool enable, Error **errp)
+{
+    ((SonyMachineState *)obj)->send_f1 = enable;
+}
+
+static char *get_bundle_limit(Object *obj, Error **errp)
+{
+    uint32_t limit = ((SonyMachineState *)obj)->bundle_limit;
+    return g_strdup_printf("%u", limit ? limit : 1600000000U);
+}
+
+static void set_bundle_limit(Object *obj, const char *value, Error **errp)
+{
+    uint32_t limit;
+    if (qemu_strtoui(value, NULL, 10, &limit) < 0 || !limit || *value == '-') {
+        error_setg(errp, "bundle-limit expects a positive 32-bit decimal count");
+        return;
+    }
+    ((SonyMachineState *)obj)->bundle_limit = limit;
+}
 
 static void vaio_intr(void *opaque, int line, int level)
 {
@@ -198,7 +227,11 @@ static void vaio_init(MachineState *ms)
     s->sony->pool_base = SONY_POOL_BASE;
     s->sony->pool_end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 400000000;
+    s->budget = ((SonyMachineState *)ms)->bundle_limit;
+    if (!s->budget) {
+        s->budget = 1600000000;
+    }
+    s->sony->send_f1 = ((SonyMachineState *)ms)->send_f1;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 16 << 20;
@@ -233,6 +266,10 @@ static void vaio_class_init(MachineClass *mc)
     mc->no_serial = true;
     object_class_property_add_str(OBJECT_CLASS(mc), "native-config",
                                   get_native_config, set_native_config);
+    object_class_property_add_str(OBJECT_CLASS(mc), "bundle-limit",
+                                  get_bundle_limit, set_bundle_limit);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "send-f1",
+                                   get_send_f1, set_send_f1);
 }
 
 DEFINE_MACHINE_EXTENDED("vaio-c1msx", MACHINE, SonyMachineState,
