@@ -78,6 +78,7 @@ typedef struct CPUArchState {
     uint32_t link;
     bool link_valid;
     uint32_t pending, addr[TM5_STORES], value[TM5_STORES];
+    uint8_t missing[TM5_STORES];
     uint32_t start, end, stop, budget;
     uint32_t rom_base, rom_len, data_base, data_len;
     uint8_t *data, *rom;

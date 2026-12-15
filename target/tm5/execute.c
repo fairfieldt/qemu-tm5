@@ -22,6 +22,7 @@ typedef struct Delta {
     uint64_t writes;
     bool store, store64;
     bool guest_store;
+    uint8_t missing[2];
     uint32_t high;
     uint32_t publish;
     uint32_t tag_address, tag_value;
@@ -653,9 +654,11 @@ publish:
     }
     if (t.store) {
         s->addr[s->pending] = t.addr;
+        s->missing[s->pending] = t.missing[0];
         s->value[s->pending++] = t.value;
         if (t.store64) {
             s->addr[s->pending] = t.addr + 4;
+            s->missing[s->pending] = t.missing[1];
             s->value[s->pending++] = t.high;
         }
     }
@@ -664,6 +667,12 @@ publish:
             if (s->sony && (s->addr[i] & 0x80000000U)) {
                 g_hash_table_insert(s->sony->guest_words, GUINT_TO_POINTER(s->addr[i]),
                                     GUINT_TO_POINTER(s->value[i]));
+                gpointer mask = GUINT_TO_POINTER(s->addr[i] + 1);
+                if (s->missing[i]) {
+                    g_hash_table_insert(s->sony->guest_words, mask, GUINT_TO_POINTER(s->missing[i]));
+                } else {
+                    g_hash_table_remove(s->sony->guest_words, mask);
+                }
             } else {
                 stl_le_p(s->data + s->addr[i], s->value[i]);
             }
