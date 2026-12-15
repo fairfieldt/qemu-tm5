@@ -2,6 +2,7 @@
 /* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "fpu/softfloat.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-loop.h"
@@ -35,6 +36,10 @@ typedef struct Delta {
     bool wide_out, config_read, config_write;
     uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
     uint64_t local_value;
+    bool wide_write;
+    unsigned wide_index;
+    uint64_t wide_value;
+    uint16_t wide_high;
     bool out8, in8;
     uint8_t rtc;
     uint16_t port;
@@ -87,6 +92,10 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         }
         for (i = 0; i < 296; i++) {
             printf("%02x", s->data[0x1bd348 + i]);
+        }
+        printf("\",\"longrun\":\"");
+        for (i = 0; i < 5 * 0xd0; i++) {
+            printf("%02x", s->data[0x222260 + i]);
         }
         printf("\",\"pool\":\"");
         for (i = 0; i < 80; i++) {
@@ -629,7 +638,8 @@ publish:
         }
     }
     if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 || s->pc == 0x1167e0 ||
-         s->pc == 0xb3c48 || s->pc == 0xed940 || s->pc == 0xb3d30)) {
+         s->pc == 0xb3c48 || s->pc == 0xed940 || s->pc == 0xb3d30 ||
+         s->pc == 0x1258c0)) {
         sony_bootstrap(s);
     }
     if (s->pc == s->stop) {

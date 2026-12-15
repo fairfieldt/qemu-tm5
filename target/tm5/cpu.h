@@ -40,6 +40,8 @@ typedef struct SonyTM5 {
     bool cfg_valid[256];
     uint32_t scratch[256];
     uint64_t wide[64];
+    uint16_t wide_high[64];
+    uint32_t s53;
     bool wide_valid[64];
     bool scratch_valid[256];
     uint64_t invalidate[2];

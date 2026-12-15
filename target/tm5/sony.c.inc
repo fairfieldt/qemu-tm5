@@ -75,13 +75,55 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         s->pc == 0x174ad8 || s->pc == 0x174df8 || s->pc == 0x174e68)) {
         return true;
     }
+    if (slot1 && w == 0x56b0350e) {
+        t->csr_write = true;
+        t->csr = 192 + 53;
+        t->csr_value = 14;
+        return true;
+    }
+    if (slot1 && (w == 0x3a824030 || w == 0x3a82802c ||
+                  (w == 0x32820928 && s->pc == 0x126600))) {
+        float_status status = { 0 };
+        floatx80 result;
+        if (!v->wide_valid[y] || (op == 0x328 && !v->wide_valid[x])) {
+            finish(s, "wide-input", 2);
+        }
+        if (op == 0x3a8) {
+            if (!v->wide[y] || v->wide[y] > INT32_MAX || v->wide_high[y]) {
+                finish(s, "extended-input", 2);
+            }
+            result = int32_to_floatx80(v->wide[y], &status);
+        } else {
+            floatx80 num = make_floatx80(v->wide_high[x], v->wide[x]);
+            floatx80 den = make_floatx80(v->wide_high[y], v->wide[y]);
+            if (!num.high || !den.high) {
+                finish(s, "extended-input", 2);
+            }
+            result = floatx80_div(num, den, &status);
+        }
+        t->wide_write = true;
+        t->wide_index = d;
+        t->wide_value = result.low;
+        t->wide_high = result.high;
+        return true;
+    }
+    if (slot1 && op == 0x350 && !k && x == y && d < 32 && x < 32) {
+        if (!v->wide_valid[x]) {
+            finish(s, "wide-input", 2);
+        }
+        t->wide_write = true;
+        t->wide_index = d;
+        t->wide_value = v->wide[x];
+        t->wide_high = v->wide_high[x];
+        return true;
+    }
     if (slot1 && op == 0x860 && k == 3 && d < 32 && x < 32 && y < 32) {
         if (!v->wide_valid[x] || !v->wide_valid[y]) {
             finish(s, "wide-input", 2);
         }
-        t->local_write = true;
-        t->local = 1024 + d;
-        t->local_value = (v->wide[x] & UINT32_MAX) * (v->wide[y] & UINT32_MAX);
+        t->wide_write = true;
+        t->wide_index = d;
+        t->wide_value = (v->wide[x] & UINT32_MAX) * (v->wide[y] & UINT32_MAX);
         return true;
     }
     if (op == 0x068 && slot1 && t->divide) {
@@ -840,9 +882,47 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
     if (w == 0x02c00003) {
         return true;
     }
+    if (op == 0x090 && x == 20 && d == 27 &&
+        ((s->pc == 0x125850 && k == 3) || (s->pc == 0x125860 && k == 1))) {
+        a = reg(s, y);
+        if (a != (k == 3 ? 0x17fc10 : 0x17fc18) ||
+            (k == 1 && !v->wide_valid[d])) {
+            finish(s, "wide-table", 2);
+        }
+        t->wide_write = true;
+        t->wide_index = d;
+        t->wide_value = k == 3 ? ldq_le_p(s->data + a) : v->wide[d];
+        t->wide_high = k == 3 ? 0 : lduw_le_p(s->data + a);
+        return true;
+    }
+    if (op == 0x094 && d == 28 && x == 8 && (k == 3 || k == 1)) {
+        a = reg(s, y);
+        if (!v->wide_valid[x] || (a & 3) || a < 0x222260 ||
+            a > 0x2228e0 - (k == 3 ? 8 : 4) || s->pending > TM5_STORES - 2) {
+            finish(s, "extended-output", 2);
+        }
+        t->store = true;
+        t->addr = a;
+        if (k == 3) {
+            t->store64 = true;
+            t->value = v->wide[x];
+            t->high = v->wide[x] >> 32;
+        } else {
+            value = ldl_le_p(s->data + a);
+            for (i = s->pending; i > 0; i--) {
+                if (s->addr[i - 1] == a) {
+                    value = s->value[i - 1];
+                    break;
+                }
+            }
+            t->value = (value & 0xffff0000U) | v->wide_high[x];
+        }
+        return true;
+    }
     if (op == 0x088 && x == 20 && k == 2) {
         a = reg(s, y);
-        if (t->local_write || (a & 3) || a < 0x183ab0 || a >= 0x183ac0) {
+        if (t->local_write || (a & 3) || ((a < 0x183ab0 || a >= 0x183ac0) &&
+                                         a != 0x183bec && a != 0x222308)) {
             finish(s, "wide-table", 2);
         }
         t->local_write = true;
@@ -955,6 +1035,14 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             return true;
         }
     }
+    if (s->pc == 0x125fe0 && w == 0x0443a393) {
+        if (reg(s, y) != 0x47c || ((reg(s, x) ^ v->config[1]) & ~0x3e02000U)) {
+            finish(s, "config-change", 2);
+        }
+        t->config_write = true;
+        t->fetched = reg(s, x);
+        return true;
+    }
     if (w == 0x0443aaa7 && (s->pc == 0x122dd0 || s->pc == 0x122e48)) {
         if (reg(s, y) != 0x47c || (reg(s, x) ^ v->config[1]) != 8) {
             finish(s, "config-change", 2);
@@ -1044,6 +1132,24 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         }
         t->local_write = true;
         t->local = 512 + ((a - 0xc00) >> 3);
+        return true;
+    }
+    if (op == 0x46 && d == 13) {
+        if (!v->local_valid[index]) {
+            finish(s, "local-read", 2);
+        }
+        t->local_write = true;
+        t->local = index;
+        t->local_value = (v->local[index] & ~65535U) | (reg(s, x) & 65535);
+        return true;
+    }
+    if (op == 0x44 && d == 13 && k == 2) {
+        if (reg(s, y) != 0x2d2 || !v->local_valid[0xb4]) {
+            finish(s, "local-address", 2);
+        }
+        t->local_write = true;
+        t->local = 0xb4;
+        t->local_value = (v->local[0xb4] & 65535) | (reg(s, x) << 16);
         return true;
     }
     if (op == 0x46 && d == 28) {
@@ -1194,6 +1300,13 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
               (a >= 0x20000 && a < 0x20004) ||
               (a >= 0x243dcc && a < 0x243dd0) ||
               (a >= 0x24e210 && a < 0x24e240) ||
+              (a >= 0x221c28 && a < 0x221c2c) ||
+              (a >= 0x222260 && a < 0x2228e0) ||
+              (a >= 0x221ca8 && a < 0x221cc8) ||
+              (a >= 0x243dac && a < 0x243db0) ||
+              (a >= 0x221c30 && a < 0x221c74) ||
+              (a >= 0x258b60 && a < 0x258b74) ||
+              (a >= 0x22220c && a < 0x222210) ||
               (a >= 0x24e240 && a < 0x256240) ||
               off == 0x25626c || (a >= 0x260000 && a < 0x283000) ||
               (a >= 0x284000 && a < 0x2a0000) ||
@@ -1252,6 +1365,11 @@ static void sony_publish(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b,
     stl_le_p(event + 16, c);
     stl_le_p(event + 20, d);
     g_checksum_update(v->path, event, 8 + len);
+    if (t->wide_write) {
+        v->wide_valid[t->wide_index] = true;
+        v->wide[t->wide_index] = t->wide_value;
+        v->wide_high[t->wide_index] = t->wide_high;
+    }
     if (t->config_read) {
         fprintf(stderr, "config-read %08x %04x %08x\n", s->pc, t->guest, t->fetched);
     }
@@ -1338,6 +1456,7 @@ static void sony_publish(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b,
         }
         if (t->local >= 1024) {
             v->wide[t->local - 1024] = t->local_value;
+            v->wide_high[t->local - 1024] = 0;
             v->wide_valid[t->local - 1024] = true;
         } else if (t->local >= 768) {
             v->scratch[t->local - 768] = t->local_value;
@@ -1390,6 +1509,9 @@ static void sony_publish(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b,
     case 192 + 34:
         v->access[t->csr - 192 - 33] = t->csr_value;
         break;
+    case 192 + 53:
+        v->s53 = t->csr_value;
+        break;
     case 64 + 49:
         v->s49 = t->csr_value;
         break;
@@ -1419,7 +1541,8 @@ static void sony_bootstrap(CPUTM5State *s)
     SonyTM5 *v = s->sony;
     uint32_t entry = s->pc == 0x11ae10 ? 0x1164e0 :
                      s->pc == 0x1167e0 ? 0xed300 : s->pc == 0xb3c48 ? 0xed900 :
-                     s->pc == 0xed940 ? 0x129e28 : 0x109b20;
+                     s->pc == 0xed940 ? 0x129e28 :
+                     s->pc == 0xb3d30 ? 0x125560 : 0x109b20;
 
     if (v->installed != 1002 || s->pending ||
         memcmp(v->code + SONY_IRAM, v->code + 0x1757e0, 0x1f50)) {
@@ -1437,7 +1560,7 @@ static void sony_bootstrap(CPUTM5State *s)
     memset(v->csr_valid, 0, sizeof(v->csr_valid));
     memset(v->csr, 0, sizeof(v->csr));
     memset(v->cfg_valid, 0, sizeof(v->cfg_valid));
-    if (entry != 0x109b20) {
+    if (entry != 0x109b20 && entry != 0x125560) {
         memset(v->scratch_valid, 0, sizeof(v->scratch_valid));
     }
     if (entry == 0x1164e0) {
@@ -1481,6 +1604,18 @@ static void sony_bootstrap(CPUTM5State *s)
         memcmp(s->data + 0x1a91a0, s->data + 0x1aa0c0, 0x760)) {
         finish(s, "optimizer-copy", 2);
     }
+    if (entry == 0x125560) {
+        s->initialized = (63U << 25) | (1ULL << 47);
+        s->r[47] = 0x1cc360;
+        s->link = 0x116b60;
+        s->link_valid = true;
+        v->local_valid[0xb4] = true;
+        memcpy(s->data + 0x80000, s->rom + 0x7be00, 0x800);
+        stl_le_p(s->data + 0x24be24, 0x80000);
+        return;
+    }
+    v->local_valid[0xb4] = true;
+    v->local[0xb4] = ldl_le_p(s->data + 0x1a0c68);
     v->seeded = true;
     vaio_pmu_reset(v->pmu);
     memcpy(v->cmos + 0x10, vaio_cmos, sizeof(vaio_cmos));
@@ -1585,15 +1720,6 @@ static void sony_bootstrap(CPUTM5State *s)
     v->cfg_valid[0x67] = true;
     v->cfg[0x67] = 0x400;
     stl_le_p(s->data + 0x242a98, v->config[2]);
-    for (unsigned i = 0; i < 32; i++) {
-        if (s->rom[0x7be00 + 0x57c + i * 2] == ((v->config[1] >> 16) & 31)) {
-            stl_le_p(s->data + 0x1a0c64, i);
-            break;
-        }
-        if (i == 31) {
-            finish(s, "unknown-oem-voltage-selector", 2);
-        }
-    }
     v->local_valid[0xa2] = v->scratch_valid[0x57] = true;
     v->csr_valid[8] = true;
     stl_le_p(s->data + 0x222144, 4); /* A1AC0..A1B00 DRAM profile. */
