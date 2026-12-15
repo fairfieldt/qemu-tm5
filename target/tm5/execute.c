@@ -459,12 +459,12 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = read_link(s);
         }
         return;
-    } else if (s->sony && (w == 0x3c000000 || w == 0x3a000000)) {
+    } else if (s->sony && (w == 0x3c000000 || w == 0x3a000000 || w == 0x3e000000)) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
         lt = !!(s->flags & S) != !!(s->flags & O);
-        if (w == 0x3a000000 ? !lt : lt || (s->flags & Z)) {
+        if (w == 0x3a000000 ? !lt : (!!(lt || (s->flags & Z)) != (cc & 1))) {
             t->pc = read_link(s);
         }
         return;
@@ -477,6 +477,23 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             return;
         }
         t->pc = read_link(s);
+        return;
+    } else if (s->sony && (w >> 23 == 0x112 || w >> 23 == 0x110) && s->pc >= s->sony->pool_base &&
+               s->pc < s->sony->pool_end) {
+        if (!s->sony->csr[32]) {
+            finish(s, "call-return", 2);
+        }
+        t->from = w >> 23 == 0x112;
+        t->pc = target;
+        return;
+    } else if (s->sony && w == 0x08c00000 && s->pc >= s->sony->pool_base &&
+               s->pc < s->sony->pool_end) {
+        SonyTM5 *v = s->sony;
+        if (v->csr[35] != reg(s, 8) || v->csr[37] != 0x040008b0 || v->iram_base) {
+            finish(s, "return-tag", 2);
+        }
+        t->from = true;
+        t->pc = SONY_IRAM + 0x850;
         return;
     } else if (s->sony && w == 0x00400000) {
         if (!s->sony->dispatch_valid) {
@@ -491,6 +508,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
     } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
                ((w & 0xfd800000) == 0xe9000000 ||
+                (w & 0xfd800000) == 0xed000000 ||
+                (w & 0xfd800000) == 0xf1000000 ||
                 (w & 0xfd800000) == 0xe5000000)) {
         if (sony_condition(s, cc)) {
             t->from = true;
@@ -556,6 +575,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     bool literal = (form == 0 && !(b >> 31)) ||
                    (form == 2 && (((b >> 20) & 0x183) == 0x183 ||
                                   ((b >> 20) & 0x1ff) == 0x182 ||
+                                  ((b >> 20) & 0x1ff) == 0x1a6 ||
                                   ((b >> 20) & 0x1ff) == 0x1b6 ||
                                   ((b >> 20) & 0x1ff) == 0x1ba ||
                                   ((b >> 20) & 0x1ff) == 0x1e2 ||
@@ -591,7 +611,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         /* Roll back to the preceding commit. This exact interval writes
          * registers, flags, link and local[65] only. Enter the CMS handler. */
         SonyTM5 *v = s->sony;
-        if (!v->lookup.valid || s->pending || v->mode != 0x1078 ||
+        if (!v->lookup.valid || s->pending || (v->mode != 0x1078 && v->mode != 0x1ffd) ||
             !v->csr[59] || v->local[0xa4] != v->ext[48]) {
             finish(s, "profile-context", 2);
         }
