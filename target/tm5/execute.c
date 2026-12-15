@@ -21,7 +21,7 @@ typedef struct Delta {
     bool link_valid;
     uint32_t link;
     unsigned csr, local;
-    bool csr_write, local_write, fetch;
+    bool csr_write, local_write, fetch, divide;
     uint32_t csr_value, local_value, guest, width, fetched;
     bool out8, in8;
     uint8_t rtc;
@@ -61,6 +61,20 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         }
         for (i = 0; i < 296; i++) {
             printf("%02x", s->data[0x1bd348 + i]);
+        }
+        printf("\",\"pool\":\"");
+        for (i = 0; i < 80; i++) {
+            printf("%02x", s->data[0x25641c + i]);
+        }
+        for (i = 0; i < 52; i++) {
+            printf("%02x", s->data[0x300000 + i]);
+        }
+        for (i = 0; i < 16; i++) {
+            printf("%02x", s->data[0x300ff0 + i]);
+        }
+        printf("\",\"ir\":\"");
+        for (i = 0; i < 6 * 76; i++) {
+            printf("%02x", s->data[0x2101c0 + i]);
         }
         printf("\"");
         printf(",\"path\":\"%s\",\"pairs\":%u,\"seeded\":%s,"
@@ -319,15 +333,11 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     unsigned cc = (w >> 25) & 15;
     bool take, lt;
 
-    if (s->sony && (w == 0x8280018b || w == 0x8280018c ||
-                    w == 0x80800104 || w == 0x80800116 ||
-                    w == 0x808001a8 || w == 0x808001bc ||
-                    w == 0xa48001c2 || w == 0xaa80012e ||
-                    w == 0xaa800140 || w == 0x8080013a || w == 0xaa800158 ||
-                    w == 0x8080007e || w == 0x808000a2 || w == 0xa880007c ||
-                    w == 0x8080007d || w == 0x80800082 || w == 0x80800085 ||
-                    w == 0x80800086 || w == 0xe8800084 || w == 0xec800086 ||
-                    w == 0xe8800083 || w == 0xea800085 || w == 0xaa800084)) {
+    unsigned type = w >> 24;
+
+    if (s->sony && (w & 0x800000) &&
+        (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
+         type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec)) {
         if (s->sony->installed <= (target >> 3)) {
             finish(s, "uninstalled-code", 2);
         }
@@ -485,8 +495,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         s->pending = 0;
         s->commits++;
     }
-    if (s->sony && !s->sony->seeded && s->pc == 0x11ae10) {
-        sony_interpreter(s);
+    if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 ||
+                                        s->pc == 0xb3c48 || s->pc == 0xed940)) {
+        sony_bootstrap(s);
     }
     if (s->pc == s->stop) {
         finish(s, "boundary", 0);

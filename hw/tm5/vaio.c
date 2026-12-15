@@ -38,10 +38,10 @@ static void vaio_init(MachineState *ms)
     s->start = SONY_CMS;
     s->end = SONY_IRAM + 0x2000;
     s->pc = 0x11add0;
-    s->budget = 50000;
+    s->budget = 200000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
-    s->data_len = 0x25e240;
+    s->data_len = 0x301000;
     s->data = g_malloc0(s->data_len);
     s->rom_len = length;
     s->rom = g_steal_pointer(&image);

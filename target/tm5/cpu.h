@@ -21,6 +21,8 @@ typedef struct SonyTM5 {
     uint32_t dynamic, mode, cfg[256], access[2];
     bool cfg_valid[256];
     uint32_t scratch[256];
+    uint32_t wide[64];
+    bool wide_valid[64];
     bool scratch_valid[256];
     uint64_t invalidate[2];
     uint32_t rtc_index;
