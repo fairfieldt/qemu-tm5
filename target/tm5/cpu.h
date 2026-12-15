@@ -38,6 +38,8 @@ typedef struct SonyTM5 {
     uint64_t invalidate[2];
     uint32_t rtc_index;
     uint8_t cmos[128];
+    uint8_t speaker, refresh, pit_mode[3], pit_low[3];
+    uint32_t pit_reload[3];
     bool rtc_valid;
     bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
     bool seeded;

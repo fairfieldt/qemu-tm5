@@ -63,6 +63,17 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
     if (s->sony) {
         SonyTM5 *v = s->sony;
 
+        printf(",\"pit\":[%u,%u,%u],\"attributes\":[%u,%u],\"host\":\"",
+               v->pit_reload[0], v->pit_reload[1], v->pit_reload[2],
+               v->cfg[0x31], v->cfg[0x39]);
+        for (i = 0; i < 8; i++) {
+            printf("%02x", s->data[0x221df8 + i]);
+        }
+        printf("\",\"page_flags\":\"");
+        for (i = 0; i < 128; i++) {
+            printf("%02x", s->data[0x27c080 + i]);
+        }
+        printf("\"");
         printf(",\"saved\":[");
         for (i = 0; i < 8; i++) {
             printf("%s%u", i ? "," : "", v->local[i]);
@@ -377,7 +388,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
          type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec ||
-         type == 0xee || type == 0xfc || type == 0xfe)) {
+         type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
         if (s->sony->installed <= (target >> 3)) {
             finish(s, "uninstalled-code", 2);
         }
@@ -419,12 +430,12 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = read_link(s);
         }
         return;
-    } else if (s->sony && (w == 0x28000000 || w == 0x29000000 ||
+    } else if (s->sony && (w == 0x26000000 || w == 0x28000000 || w == 0x29000000 ||
                            w == 0x2a000000 || w == 0x2c000000 || w == 0x2e000000)) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
-        if (!!(s->flags & ((cc & 2) ? (Z | C) : Z)) == (cc & 1)) {
+        if (!!(s->flags & (cc == 3 ? C : (cc & 2) ? (Z | C) : Z)) == (cc & 1)) {
             return;
         }
         t->pc = read_link(s);
@@ -441,7 +452,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             finish(s, "pc-alignment", 2);
         }
     } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
-               (w & 0xfd800000) == 0xe9000000) {
+               ((w & 0xfd800000) == 0xe9000000 ||
+                (w & 0xfd800000) == 0xe5000000)) {
         if (sony_condition(s, cc)) {
             t->from = true;
             t->pc = target;
@@ -508,7 +520,8 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
                                   ((b >> 20) & 0x1ff) == 0x182 ||
                                   ((b >> 20) & 0x1ff) == 0x1b6 ||
                                   ((b >> 20) & 0x1ff) == 0x1ba ||
-                                  ((b >> 20) & 0x1ff) == 0x1e2));
+                                  ((b >> 20) & 0x1ff) == 0x1e2 ||
+                                  ((b >> 20) & 0x1ff) == 0x1f2));
     bool second = form != 3 && !(form == 2 && literal);
     Delta t = { .pc = s->pc + (form == 0 ? 16 : 8),
                 .mem_k = form <= 1 ? ((form ? b : d) & 3) : 0,
