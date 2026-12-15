@@ -34,7 +34,9 @@ typedef struct Delta {
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
     bool wide_out, config_read, config_write;
-    uint32_t idle, iram_index;
+    bool dram_read, dram_write;
+    uint64_t dram_value;
+    uint32_t idle, iram_index, iram_base, iram_length;
     uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
     uint64_t local_value;
     bool wide_write;
@@ -403,13 +405,11 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
          type == 0xaa || type == 0xb2 || type == 0xb8 || type == 0xba ||
          type == 0xbc || type == 0xbe || type == 0xe8 || type == 0xea || type == 0xec ||
          type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
-        if (target >= 0x8000 && target < 0x8810) {
-            if (!s->sony->overlay) {
-                finish(s, "missing-overlay", 2);
-            }
-            target -= 0x8000;
+        if (s->sony->iram_cursor || (target & ~0x1fffU) != s->sony->iram_base) {
+            finish(s, "missing-overlay", 2);
         }
-        if (s->sony->installed <= (target >> 3)) {
+        target &= 0x1fff;
+        if (target >= s->sony->iram_length || s->sony->installed <= (target >> 3)) {
             finish(s, "uninstalled-code", 2);
         }
         if (w >> 29 == 5) {
@@ -559,6 +559,17 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
          !s->sony->published[(t.pc - 1 - SONY_POOL_BASE) / 32])) {
         finish(s, "uninstalled-code", 2);
     }
+    if (s->sony && s->pc >= SONY_IRAM && s->pc < SONY_IRAM + 0x2000 &&
+        (s->sony->iram_cursor || t.pc > SONY_IRAM + s->sony->iram_length)) {
+        finish(s, "missing-overlay", 2);
+    }
+    if (s->sony && s->sony->iram_base == 0x2000 && s->pc == SONY_IRAM + 0x68 &&
+        (s->sony->remap || s->pending || reg(s, 25) != 0x8000000 ||
+         reg(s, 26) != 0x1000000 || reg(s, 31) != 0x1100000 ||
+         reg(s, 32) != 0x100008 || reg(s, 33) != 0x8100000 ||
+         reg(s, 34) != 0x100000 || reg(s, 49) != 0x100010)) {
+        finish(s, "dram-profile", 2);
+    }
     if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
         b == 0x8235dd00 && c == 0x4680248b && d == 0x03b00600 && reg(s, 29) == 1) {
         /* Roll back to the preceding commit. This exact interval writes
@@ -594,6 +605,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     }
     if (form == 0 || form == 1) {
         lsu(s, &t, form ? b & 0x1fffffff : d & 0x7fffffff);
+        if ((t.dram_read || t.dram_write) && !commit) {
+            finish(s, "dram-access", 2);
+        }
         if (t.publish && !commit) {
             finish(s, "sync-pending", 2);
         }

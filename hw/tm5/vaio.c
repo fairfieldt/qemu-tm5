@@ -56,6 +56,27 @@ static void set_native_config(Object *obj, const char *value, Error **errp)
     ms->supplied = (len + 1) / 9;
 }
 
+static void vaio_member(uint8_t *rom, uint8_t *out, unsigned len)
+{
+    z_stream z = { 0 };
+    int ret;
+
+    z.next_in = rom + ldl_le_p(rom + 8);
+    z.avail_in = ldl_le_p(rom + 12) - ldl_le_p(rom + 8);
+    z.next_out = out;
+    z.avail_out = len;
+    if (inflateInit2(&z, 31) != Z_OK) {
+        error_report("cannot initialize image decompressor");
+        exit(EXIT_FAILURE);
+    }
+    ret = inflate(&z, Z_FINISH);
+    inflateEnd(&z);
+    if (ret != Z_STREAM_END || z.total_out != len) {
+        error_report("invalid Sony gzip member");
+        exit(EXIT_FAILURE);
+    }
+}
+
 static void vaio_init(MachineState *ms)
 {
     g_autofree char *sha = NULL;
@@ -63,9 +84,6 @@ static void vaio_init(MachineState *ms)
     gsize length;
     CPUTM5State *s;
     MemoryRegion *code;
-    z_stream z = { 0 };
-    uint8_t *rom;
-    int ret;
 
     if (!ms->firmware ||
         !g_file_get_contents(ms->firmware, (char **)&image, &length, NULL) ||
@@ -88,28 +106,15 @@ static void vaio_init(MachineState *ms)
     s->start = SONY_CMS;
     s->end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 4000000;
+    s->budget = 40000000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
-    s->data_len = 0x34c208;
+    s->data_len = 16 << 20;
     s->data = g_malloc0(s->data_len);
     s->rom_len = length;
     s->rom = g_steal_pointer(&image);
-    rom = s->rom + 0xc0000;
-    z.next_in = rom + ldl_le_p(rom + 8);
-    z.avail_in = ldl_le_p(rom + 12) - ldl_le_p(rom + 8);
-    z.next_out = s->data + SONY_CMS;
-    z.avail_out = SONY_LENGTH;
-    if (inflateInit2(&z, 31) != Z_OK) {
-        error_report("cannot initialize CMS decompressor");
-        exit(EXIT_FAILURE);
-    }
-    ret = inflate(&z, Z_FINISH);
-    inflateEnd(&z);
-    if (ret != Z_STREAM_END || z.total_out != SONY_LENGTH) {
-        error_report("invalid Sony CMS gzip member");
-        exit(EXIT_FAILURE);
-    }
+    vaio_member(s->rom + 0x7916c, s->data + 0x46000, 0x7320);
+    vaio_member(s->rom + 0xc0000, s->data + SONY_CMS, SONY_LENGTH);
     code = g_new0(MemoryRegion, 1);
     memory_region_init_ram(code, NULL, "vaio.native", s->end, &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0, code);
