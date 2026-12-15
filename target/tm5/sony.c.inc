@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
+#include "hw/vaio.h"
 static bool sony_condition(CPUTM5State *s, unsigned cc)
 {
     uint32_t f = s->sony->csr[0];
@@ -537,12 +538,6 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         return true;
     }
     if (w == 0x040012a1) {
-        static const uint8_t cmos[] = {
-            0x00, 0xed, 0xf0, 0x05, 0x03, 0x80, 0x02, 0x00,
-            0xfc, 0x01, 0x00, 0x00, 0x46, 0x34, 0xd6, 0x47,
-            0x34, 0xd6, 0x87, 0x98, 0xc0, 0xc0, 0xff, 0x9f,
-            0xff, 0x01, 0x00, 0x00, 0x00, 0xa4, 0x0b, 0xe6
-        };
         if (reg(s, y) != 0x71 || !v->rtc_valid) {
             finish(s, "unmodeled-port", 2);
         }
@@ -550,7 +545,7 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             finish(s, "cmos", 2);
         }
         t->in8 = true;
-        t->rtc = cmos[v->rtc_index - 0x10];
+        t->rtc = vaio_cmos[v->rtc_index - 0x10];
         put(s, t, d, (reg(s, d) & ~255U) | t->rtc);
         return true;
     }

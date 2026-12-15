@@ -236,7 +236,13 @@ static void pc_init1(MachineState *machine, const char *pci_type)
 
     gsi_state = pc_gsi_create(&x86ms->gsi, true);
 
-    pci_dev = pci_new_multifunction(-1, pcms->south_bridge);
+    if (!strcmp(MACHINE_GET_CLASS(machine)->name, "vaio-c1msx")) {
+        pci_dev = pci_new_multifunction(PCI_DEVFN(7, 0), pcms->south_bridge);
+        qdev_prop_set_int32(DEVICE(&PIIX_PCI_DEVICE(pci_dev)->ide),
+                            "addr", PCI_DEVFN(0x10, 0));
+    } else {
+        pci_dev = pci_new_multifunction(-1, pcms->south_bridge);
+    }
     object_property_set_bool(OBJECT(pci_dev), "has-usb",
                              machine_usb(machine), &error_abort);
     object_property_set_bool(OBJECT(pci_dev), "has-acpi",
@@ -434,6 +440,8 @@ static void pc_i440fx_machine_11_1_options(MachineClass *m)
 }
 
 DEFINE_I440FX_MACHINE_AS_LATEST(11, 1);
+
+#include "vaio.c.inc"
 
 static void pc_i440fx_machine_11_0_options(MachineClass *m)
 {

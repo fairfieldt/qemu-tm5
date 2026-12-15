@@ -443,6 +443,10 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             check_update_timer(s);
             break;
         case RTC_IBM_PS2_CENTURY_BYTE:
+            if (s->no_ps2_century) {
+                s->cmos_data[s->cmos_index] = data;
+                break;
+            }
             s->cmos_index = RTC_CENTURY;
             /* fall through */
         case RTC_CENTURY:
@@ -670,6 +674,10 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
     } else {
         switch(s->cmos_index) {
         case RTC_IBM_PS2_CENTURY_BYTE:
+            if (s->no_ps2_century) {
+                ret = s->cmos_data[s->cmos_index];
+                break;
+            }
             s->cmos_index = RTC_CENTURY;
             /* fall through */
         case RTC_CENTURY:

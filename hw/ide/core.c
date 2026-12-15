@@ -1923,7 +1923,7 @@ static bool cmd_smart(IDEState *s, uint8_t cmd)
         return true;
 
     case SMART_ATTR_AUTOSAVE:
-        switch (s->sector) {
+        switch ((uint8_t)s->nsector) {
         case 0x00:
             s->smart_autosave = 0;
             break;

@@ -348,7 +348,9 @@ static void pci_piix_realize(PCIDevice *dev, const char *uhci_type,
     isa_connect_gpio_out(ISA_DEVICE(&d->rtc), 0, irq);
 
     /* IDE */
-    qdev_prop_set_int32(DEVICE(&d->ide), "addr", dev->devfn + 1);
+    if (PCI_DEVICE(&d->ide)->devfn == -1) {
+        qdev_prop_set_int32(DEVICE(&d->ide), "addr", dev->devfn + 1);
+    }
     if (!qdev_realize(DEVICE(&d->ide), BUS(pci_bus), errp)) {
         return;
     }
