@@ -26,6 +26,7 @@ typedef struct SonyTM5 {
     uint8_t pmu[256], isa[256];
     bool pmu_valid[256], isa_valid[256];
     uint32_t dispatch;
+    uint32_t ext[32];
     bool dispatch_valid;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;
     uint32_t dynamic, mode, cfg[256], access[2], s49;
@@ -36,6 +37,7 @@ typedef struct SonyTM5 {
     bool scratch_valid[256];
     uint64_t invalidate[2];
     uint32_t rtc_index;
+    uint8_t cmos[128];
     bool rtc_valid;
     bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
     bool seeded;

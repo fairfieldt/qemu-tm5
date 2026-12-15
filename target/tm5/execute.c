@@ -36,6 +36,7 @@ typedef struct Delta {
     uint64_t local_value;
     bool out8, in8;
     uint8_t rtc;
+    uint16_t port;
 } Delta;
 
 static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
@@ -440,8 +441,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             finish(s, "pc-alignment", 2);
         }
     } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
-               (w & 0xff800000) == 0xe9000000) {
-        if (sony_condition(s, 4)) {
+               (w & 0xfd800000) == 0xe9000000) {
+        if (sony_condition(s, cc)) {
             t->from = true;
             t->pc = target;
         }
