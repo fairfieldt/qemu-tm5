@@ -11,6 +11,22 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 
 #define TM5_LIMIT 0x200000
 #define TM5_STORES 64
+#define SONY_IRAM 0x1c0000
+#define SONY_CMS 0x8e000
+#define SONY_LENGTH 0x11c821
+
+typedef struct SonyTM5 {
+    uint8_t *code;
+    uint32_t csr[64], local[256], irlo, irhi, control, installed;
+    uint32_t dynamic, mode, cfg[256], access[2];
+    bool cfg_valid[256];
+    uint64_t invalidate[2];
+    uint32_t rtc_index;
+    bool rtc_valid;
+    bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
+    bool seeded;
+    GChecksum *path;
+} SonyTM5;
 
 typedef struct CPUArchState {
     uint32_t pc, r[64], flags, steps, commits;
@@ -21,6 +37,7 @@ typedef struct CPUArchState {
     uint32_t start, end, stop, budget;
     uint32_t rom_base, rom_len, data_base, data_len;
     uint8_t *data, *rom;
+    SonyTM5 *sony;
 } CPUTM5State;
 
 struct ArchCPU {

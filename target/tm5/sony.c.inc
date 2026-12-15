@@ -1,0 +1,523 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
+static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1)
+{
+    SonyTM5 *v = s->sony;
+    unsigned op = w >> 20, d = (w >> 14) & 63;
+    unsigned x = (w >> 8) & 63, y = (w >> 2) & 63;
+    unsigned k = w & 3;
+    uint32_t a, b;
+    bool test;
+
+    if (w == 0x1c000000) {
+        w = v->dynamic;
+        if ((w & ~0xfc700U) == 0x13b00000 ||
+            (w & ~0x1c000U) == 0x13b02700) {
+            put(s, t, (w >> 14) & 63, reg(s, (w >> 8) & 63));
+            return true;
+        }
+        if ((w & ~0x1c000U) == 0x13902600) {
+            d = (w >> 14) & 7;
+            put(s, t, d, (reg(s, d) & ~255U) | (reg(s, 38) & 255));
+            return true;
+        }
+        if ((w & ~0x1c71dU) != 0x11c00002) {
+            finish(s, "dynamic-atom", 2);
+        }
+        op = 0x11c;
+        d = (w >> 14) & 7;
+        x = (w >> 8) & 7;
+        y = (w >> 2) & 7;
+        k = w & 3;
+    }
+    if (slot1 && op == 0x5e8 && (x == 0 || x == 55) && !d && k == 3) {
+        t->csr_write = true;
+        t->csr = 128 + x;
+        t->csr_value = reg(s, y);
+        return true;
+    }
+    if (slot1 && op == 0x5e0 && x == 55 && (w & 255) == 3) {
+        put(s, t, d, v->mode);
+        return true;
+    }
+    if (slot1 && (w == 0x46b03400 || w == 0x46b03b00)) {
+        t->csr_write = true;
+        t->csr = x;
+        return true;
+    }
+    if (w == 0x57b02203 || w == 0x57b02101) {
+        t->csr_write = true;
+        t->csr = x + 192;
+        t->csr_value = w & 255;
+        return true;
+    }
+    if (w == 0x4b0a0003) {
+        /* No translations have been installed in this profile. */
+        put(s, t, d, 0);
+        return true;
+    }
+    if (slot1 && w == 0x4eb03100) {
+        t->csr_write = true;
+        t->csr = 64 + 49;
+        return true;
+    }
+    if (slot1 && op == 0x460 && (w & 255) == 3) {
+        if (!v->csr_valid[x]) {
+            finish(s, "unmodeled-csr", 2);
+        }
+        put(s, t, d, v->csr[x]);
+        return true;
+    }
+    if (slot1 && !d && k == 3 && (op == 0x468 || op == 0x4e8)) {
+        a = reg(s, y);
+        if (op == 0x468 && !v->csr_valid[x]) {
+            finish(s, "unmodeled-csr", 2);
+        }
+        if (op == 0x4e8) {
+            if (x == 51) {
+                uint32_t index = 0x11000 + (v->installed / 512) * 0x8000
+                                + v->installed % 512;
+                if (v->installed >= 1002 || a != index ||
+                    !v->irlo_valid || !v->irhi_valid || v->control != 0xbc) {
+                    finish(s, "iram-address", 2);
+                }
+            } else if (x != 60 && x != 61) {
+                finish(s, "unmodeled-csr", 2);
+            }
+        }
+        t->csr_write = true;
+        t->csr = (op == 0x468 ? 0 : 64) + x;
+        t->csr_value = a;
+        return true;
+    }
+    if (slot1 && (w == 0x72800003 || w == 0x45800000 || w == 0x45000000 ||
+                  w == 0xa8040000 ||
+                  w == 0x70b00001 || w == 0x57b0220c)) {
+        if (w == 0x45000000 || w == 0x45800000) {
+            t->csr_write = true;
+            t->csr = 128 + 55;
+            t->csr_value = (v->mode & ~0x1000U) | ((w >> 11) & 0x1000);
+        }
+        return true;
+    }
+    if ((op == 0x030 || op == 0x038) && (d == 13 || d == 6) && k == 3) {
+        if ((uint64_t)reg(s, y) + (op == 0x038) > reg(s, x)) {
+            finish(s, "guest-limit", 2);
+        }
+        return true;
+    }
+    if (((op == 0x020 || op == 0x028) && (w & 255) == 255) ||
+        op == 0x023 || op == 0x02b) {
+        b = op & 3 ? (int8_t)w : 0;
+        if ((reg(s, x) == b) == !!(op & 8)) {
+            finish(s, "guest-check", 2);
+        }
+        return true;
+    }
+    if (((op == 0x198 || op == 0x1a8 || op == 0x1b8) && k == 3) ||
+        op == 0x19b || op == 0x1ab || (op == 0x1bb && slot1)) {
+        if (!(s->flags & VALID)) {
+            finish(s, "uninitialized-flags", 2);
+        }
+        test = ((op & 0x10) && (s->flags & C)) ||
+               ((op & 0x20) && (s->flags & Z));
+        b = (op & 3) ? (int8_t)w : reg(s, y);
+        put(s, t, d, test ? reg(s, x) : b);
+        return true;
+    }
+    if (op == 0x050 && k == 3) {
+        put(s, t, d, (reg(s, x) << 2) + reg(s, y));
+    } else if (op == 0x121) {
+        put(s, t, d, reg(s, x) & (w & 255));
+    } else if (op == 0x11b) {
+        put(s, t, d, reg(s, x) ^ (int8_t)w);
+    } else if (w == 0x13a77f00) {
+        put(s, t, d, 0);
+    } else if (op == 0x0c8 && x == 63 && k == 3) {
+        put(s, t, d, reg(s, y) & 255);
+    } else if (w == 0x0c86ee02) {
+        put(s, t, d, (int8_t)reg(s, x));
+    } else if (w == 0x119aecff || w == 0x091aab01 || w == 0x1399ea01) {
+        a = reg(s, x);
+        put(s, t, d, (op == 0x119 ? a ^ 255 :
+                      op == 0x091 ? a << 1 : a | 1) & 255);
+    } else if (w == 0x0c86e603) {
+        put(s, t, d, (int16_t)reg(s, x));
+    } else if (op == 0x140 && k == 3) {
+        put(s, t, d, (reg(s, x) + reg(s, y)) & 65535);
+    } else if (op == 0x133) {
+        put(s, t, d, reg(s, x) - (int8_t)w);
+    } else if (w == 0x1eb75a00 && !reg(s, x)) {
+        put(s, t, d, 0);
+    } else if (op == 0x092 && (w & 255) == 4) {
+        put(s, t, d, (reg(s, d) & 0xffff0000) | ((reg(s, x) << 4) & 65535));
+    } else if ((op == 0x160 || op == 0x178) && d == 62 && k == 3) {
+        a = reg(s, x);
+        b = reg(s, y);
+        compare(s, t, op == 0x160 ? a & b : a | b, 0);
+    } else if (op == 0x138 && (k == 1 || k == 2)) {
+        uint32_t mask = k == 1 ? 255 : 65535;
+        a = (reg(s, x) | reg(s, y)) & mask;
+        put(s, t, d, a | (d < 8 ? reg(s, d) & ~mask : 0));
+    } else if (op == 0x170 && d == 62 && k == 1) {
+        compare(s, t, reg(s, x) & 255, reg(s, y) & 255);
+    } else if (w == 0x07b99b0b) {
+        put(s, t, d, reg(s, x) & 31);
+    } else if ((op == 0x0aa && (w & 255) == 8) ||
+               (op == 0x0ab && (w & 255) == 16)) {
+        a = reg(s, x);
+        if (op == 0x0aa) {
+            a = (a & 0xffff0000) | ((a & 255) << 8) | ((a >> 8) & 255);
+        } else {
+            a = (a << 16) | (a >> 16);
+        }
+        put(s, t, d, a);
+    } else if (((op == 0x104 || op == 0x134) && k == 1) || w == 0x0c591c01) {
+        uint32_t sum, carry, overflow;
+        bool sub = op == 0x134;
+
+        if (!v->csr_valid[0] || t->csr_write) {
+            finish(s, "unmodeled-csr", 2);
+        }
+        a = reg(s, x) & 255;
+        b = op == 0x0c5 ? 1 : reg(s, y) & 255;
+        sum = sub ? a - b : a + b;
+        carry = op == 0x0c5 ? v->csr[0] & 1 : sum > 255;
+        sum &= 255;
+        overflow = ((sub ? a ^ b : ~(a ^ b)) & (sum ^ a)) >> 7 & 1;
+        t->csr_write = true;
+        t->csr = 0;
+        t->csr_value = (v->csr[0] & ~0x8d5) | (!sum << 6) | carry |
+                       (sum & 128) | (!__builtin_parity(sum) << 2) |
+                       ((sum ^ a ^ b) & 16) | (overflow << 11);
+        put(s, t, d, sum);
+    } else if ((op == 0x124 || op == 0x11c || op == 0x13c || op == 0x094) && k) {
+        unsigned bits = 8U << (k - 1);
+        uint32_t mask = (1ULL << bits) - 1;
+        uint32_t carry = 0;
+        if (!v->csr_valid[0] || t->csr_write) {
+            finish(s, "unmodeled-csr", 2);
+        }
+        a = reg(s, x) & mask;
+        b = reg(s, y) & mask;
+        if (op == 0x094) {
+            if (b == 0 || b > 31) {
+                finish(s, "shift-count", 2);
+            }
+            carry = (a >> (32 - b)) & 1;
+            a <<= b;
+        } else {
+            a = op == 0x124 ? a & b : op == 0x11c ? a ^ b : a | b;
+        }
+        put(s, t, d, a | (bits < 32 && d < 8 ? reg(s, d) & ~mask : 0));
+        t->csr_write = true;
+        t->csr = 0;
+        t->csr_value = (v->csr[0] & ~0x8d5) | (!a << 6) | carry |
+                       ((a >> (bits - 1)) << 7) | (!__builtin_parity(a & 255) << 2);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static uint32_t sony_read(CPUTM5State *s, Delta *t, uint32_t addr, uint32_t n)
+{
+    uint32_t off;
+    uint32_t result = 0;
+    unsigned i;
+
+    if (addr >= 0xfff80000) {
+        off = addr - 0xfff80000;
+    } else if (addr >= 0xe0000 && addr < 0x100000) {
+        off = addr - 0x80000;
+    } else {
+        finish(s, "unmapped", 2);
+    }
+    if (n > 0x80000 - off) {
+        finish(s, "unmapped", 2);
+    }
+    for (i = 0; i < n; i++) {
+        result |= (uint32_t)s->rom[0x180000 + off + i] << (8 * i);
+    }
+    t->fetch = true;
+    t->guest = addr;
+    t->width = n;
+    t->fetched = result;
+    return result;
+}
+
+static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
+{
+    SonyTM5 *v = s->sony;
+    unsigned op = w >> 20, d = (w >> 14) & 63;
+    unsigned x = (w >> 8) & 63, y = (w >> 2) & 63;
+    unsigned k = w & 3, index = w & 255;
+    uint32_t a, n, off, value;
+    int i;
+
+    if (w == 0x02c00003) {
+        if (s->pending) {
+            finish(s, "sync-pending", 2);
+        }
+        return true;
+    }
+    if (w == 0x0c4680a1 || w == 0x0c0f92a1) {
+        a = reg(s, y);
+        if (a != 0x70 && a != 0x71) {
+            finish(s, "unmodeled-port", 2);
+        }
+        return true;
+    }
+    if (op == 0x44 && d == 10 && k == 1) {
+        if (reg(s, y) != 0x70) {
+            finish(s, "unmodeled-port", 2);
+        }
+        t->out8 = true;
+        t->rtc = reg(s, x);
+        return true;
+    }
+    if (w == 0x040012a1) {
+        static const uint8_t cmos[] = {
+            0x00, 0xed, 0xf0, 0x05, 0x03, 0x80, 0x02, 0x00,
+            0xfc, 0x01, 0x00, 0x00, 0x46, 0x34, 0xd6, 0x47,
+            0x34, 0xd6, 0x87, 0x98, 0xc0, 0xc0, 0xff, 0x9f,
+            0xff, 0x01, 0x00, 0x00, 0x00, 0xa4, 0x0b, 0xe6
+        };
+        if (reg(s, y) != 0x71 || !v->rtc_valid) {
+            finish(s, "unmodeled-port", 2);
+        }
+        if (v->rtc_index < 0x10 || v->rtc_index > 0x2f) {
+            finish(s, "cmos", 2);
+        }
+        t->in8 = true;
+        t->rtc = cmos[v->rtc_index - 0x10];
+        put(s, t, d, (reg(s, d) & ~255U) | t->rtc);
+        return true;
+    }
+    if (op == 0x09c && d == 13 && x == 16 && k == 3) {
+        a = reg(s, y);
+        if (a < 0xc00 || a >= 0x1000 || (a & 7)) {
+            finish(s, "translation-invalidate", 2);
+        }
+        t->local_write = true;
+        t->local = 512 + ((a - 0xc00) >> 3);
+        return true;
+    }
+    if (op == 0x47 && (d == 13 || d == 29 || d == 14)) {
+        t->local_write = true;
+        t->local = d == 14 ? 256 + index : index;
+        t->local_value = reg(s, x);
+        return true;
+    }
+    if ((op == 0x43 || op == 0x53) && x == 6) {
+        if (!v->cfg_valid[index]) {
+            finish(s, "local-read", 2);
+        }
+        put(s, t, d, v->cfg[index]);
+        return true;
+    }
+    if ((op == 0x43 || op == 0x53) && (x == 5 || x == 21)) {
+        if (!v->local_valid[index]) {
+            finish(s, "local-read", 2);
+        }
+        put(s, t, d, v->local[index]);
+        return true;
+    }
+    if ((op == 0x40 || op == 0x50 || op == 0x58) && x == 49 && k) {
+        a = reg(s, y);
+        n = 1U << (k - 1);
+        if (op == 0x58) {
+            unsigned taken = MIN(n, 4 - (a & 3));
+            value = reg(s, d) & ((1ULL << (8 * taken)) - 1);
+            if (n > taken) {
+                value |= sony_read(s, t, a & ~3U, n - taken) << (8 * taken);
+            }
+        } else {
+            value = sony_read(s, t, a, op == 0x50 ? MIN(n, 4 - (a & 3)) : n);
+        }
+        put(s, t, d, value);
+        return true;
+    }
+    if (w == 0x018a30a1 || w == 0x018fb099 ||
+        w == 0x018670a5 || w == 0x010eb08f ||
+        w == 0x010ef09b || w == 0x010b30b7) {
+        a = reg(s, y);
+        sony_read(s, t, a, 1);
+        t->fetch = false;
+        put(s, t, d, a);
+        return true;
+    }
+    if (((op == 0x40 || op == 0x50) && (x == 4 || x == 20) &&
+         k) || (op == 0x44 && d == 12 && k == 1)) {
+        a = reg(s, y);
+        if (a & ((1U << (k - 1)) - 1)) {
+            finish(s, "alignment", 2);
+        }
+        off = (a & ~3U) - s->data_base;
+        if (off >= s->data_len ||
+            !((off >= SONY_CMS && off + 4 <= SONY_CMS + SONY_LENGTH) ||
+              a == 0x222958 || a == 0x24be24 || a == 0x222208 ||
+              a == 0x2220c8 || a == 0x2220cc ||
+              (a >= 0x222104 && a < 0x222144) ||
+              (a >= 0x243de0 && a < 0x24be24) ||
+              (a >= 0x80000 && a < 0x80800) ||
+              (a >= 0x4000 && a < 0x8000) || (a >= 0x10000 && a < 0x20000) ||
+              a == 0x2229f8 || a == 0x222a28 || a == 0x20a65c ||
+              (a >= 0x222a98 && a < 0x242a98) || a >= 0x24e240)) {
+            finish(s, "unmapped", 2);
+        }
+        value = ldl_le_p(s->data + off);
+        for (i = s->pending; i > 0; i--) {
+            if (s->addr[i - 1] == off) {
+                value = s->value[i - 1];
+                break;
+            }
+        }
+        if (op == 0x44) {
+            unsigned shift = 8 * (a & 3);
+
+            if (s->pending == TM5_STORES) {
+                finish(s, "store-limit", 2);
+            }
+            t->store = true;
+            t->addr = off;
+            t->value = (value & ~(255U << shift)) | ((reg(s, x) & 255) << shift);
+        } else {
+            put(s, t, d, k == 3 ? value :
+                (value >> (8 * (a & 3))) & (k == 1 ? 255 : 65535));
+        }
+        return true;
+    }
+    return false;
+}
+
+static void sony_publish(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b,
+                         uint32_t c, uint32_t d, unsigned len)
+{
+    SonyTM5 *v = s->sony;
+    uint8_t event[24];
+    uint8_t *dest;
+
+    stl_le_p(event, s->pc);
+    stl_le_p(event + 4, t->pc);
+    stl_le_p(event + 8, a);
+    stl_le_p(event + 12, b);
+    stl_le_p(event + 16, c);
+    stl_le_p(event + 20, d);
+    g_checksum_update(v->path, event, 8 + len);
+    if (t->fetch) {
+        fprintf(stderr, "fetch %08x %08x %u %08x\n", s->pc, t->guest,
+                t->width, t->fetched);
+    }
+    if (t->out8) {
+        v->rtc_index = t->rtc & 127;
+        v->rtc_valid = true;
+        fprintf(stderr, "out %08x 0070 %02x\n", s->pc, t->rtc);
+    }
+    if (t->in8) {
+        fprintf(stderr, "in %08x 0071 %02x %02x\n", s->pc, v->rtc_index, t->rtc);
+    }
+    if (t->local_write) {
+        if (t->local >= 512) {
+            v->invalidate[(t->local - 512) >> 6] |= 1ULL << (t->local & 63);
+        } else if (t->local >= 256) {
+            if (t->local == 256 + 0x59) {
+                v->control = t->local_value;
+            }
+            v->cfg[t->local - 256] = t->local_value;
+            v->cfg_valid[t->local - 256] = true;
+        } else {
+            v->local[t->local] = t->local_value;
+            v->local_valid[t->local] = true;
+        }
+    }
+    if (!t->csr_write) {
+        return;
+    }
+    switch (t->csr) {
+    case 128:
+        v->dynamic = t->csr_value;
+        break;
+    case 128 + 55:
+        v->mode = t->csr_value;
+        break;
+    case 192 + 33:
+    case 192 + 34:
+        v->access[t->csr - 192 - 33] = t->csr_value;
+        break;
+    case 64 + 49:
+        /* The identified startup path only writes this cell once. */
+        break;
+    case 64 + 60:
+        v->irlo = t->csr_value;
+        v->irlo_valid = true;
+        break;
+    case 64 + 61:
+        v->irhi = t->csr_value;
+        v->irhi_valid = true;
+        break;
+    case 64 + 51:
+        dest = v->code + SONY_IRAM + 8 * v->installed++;
+        stl_le_p(dest, v->irlo);
+        stl_le_p(dest + 4, v->irhi);
+        v->irlo_valid = v->irhi_valid = false;
+        break;
+    default:
+        g_assert(t->csr < 64);
+        v->csr[t->csr] = t->csr_value;
+        v->csr_valid[t->csr] = true;
+    }
+}
+
+static void sony_interpreter(CPUTM5State *s)
+{
+    SonyTM5 *v = s->sony;
+
+    if (v->installed != 1002 || s->pending ||
+        memcmp(v->code + SONY_IRAM, v->code + 0x1757e0, 0x1f50)) {
+        finish(s, "iram-mismatch", 2);
+    }
+    fprintf(stderr, "seed %08x %08x %u %u\n", s->pc, 0x109b20,
+            s->steps, s->commits);
+    v->seeded = true;
+    s->pc = 0x109b20;
+    s->flags = 0;
+    s->link_valid = false;
+    s->initialized = (1ULL << 8) | (1ULL << 11) | (1ULL << 13) | (1ULL << 23);
+    s->r[23] = 0;
+    s->initialized |= 0xfffe | (1U << 17) | (1U << 22);
+    s->r[22] = 1;
+    s->r[1] = s->r[3] = s->r[6] = s->r[7] = 0;
+    s->r[2] = ldl_le_p(v->code + 0x183990);
+    s->r[8] = 0xfff0;
+    s->r[11] = 0xffff0000;
+    s->r[13] = 0;
+    v->csr_valid[0] = v->csr_valid[17] = v->csr_valid[25] = true;
+    v->csr_valid[33] = v->csr_valid[59] = true;
+    v->csr[0] = 2;
+    v->csr[17] = 0xf000;
+    v->csr[25] = 0xffff;
+    v->csr[33] = 1;
+    v->local_valid[0x80] = v->local_valid[0x81] = true;
+    v->local_valid[0xae] = v->local_valid[0x23] = v->local_valid[0x24] = true;
+    v->local[0x80] = 0x17f6c4;
+    v->local[0x81] = 13;
+    v->local[0x23] = 0x60000010;
+    v->csr_valid[35] = v->csr_valid[36] = v->cfg_valid[2] = true;
+    v->local_valid[0xad] = v->local_valid[0x1d] = v->local_valid[0x1e] = true;
+    v->local_valid[0x63] = v->local_valid[0x64] = v->local_valid[0x65] = true;
+    v->local_valid[0x26] = v->local_valid[0x28] = v->local_valid[0x3a] = true;
+    v->local_valid[0x99] = true;
+    v->local[0x1d] = 0x1cc360;
+    v->local[0x1e] = v->mode = 0x1078;
+    v->local[0x63] = 0x10000;
+    v->csr[8] = 0x0a;
+    v->csr_valid[8] = true;
+    for (unsigned i = 0xde; i <= 0xe1; i++) {
+        v->local[i] = 1;
+        v->local_valid[i] = true;
+    }
+    memcpy(s->data + 0x80000, s->rom + 0x7be00, 0x800);
+    stl_le_p(s->data + 0x24be24, 0x80000);
+    stl_le_p(s->data + 0x2220c8, 0xffffffff);
+}

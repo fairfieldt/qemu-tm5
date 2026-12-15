@@ -20,6 +20,11 @@ typedef struct Delta {
     bool store;
     bool link_valid;
     uint32_t link;
+    unsigned csr, local;
+    bool csr_write, local_write, fetch;
+    uint32_t csr_value, local_value, guest, width, fetched;
+    bool out8, in8;
+    uint8_t rtc;
 } Delta;
 
 static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
@@ -43,8 +48,24 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
     } else {
         printf("null");
     }
-    printf(",\"ram\":\"");
-    for (i = 0; i < s->data_len; i++) {
+    if (s->sony) {
+        SonyTM5 *v = s->sony;
+
+        printf(",\"saved\":[");
+        for (i = 0; i < 8; i++) {
+            printf("%s%u", i ? "," : "", v->local[i]);
+        }
+        printf("]");
+        printf(",\"path\":\"%s\",\"pairs\":%u,\"seeded\":%s,"
+               "\"cs\":%u,\"eflags\":%u,\"cr0\":%u,\"ram\":\"",
+               g_checksum_get_string(v->path), v->installed,
+               v->seeded ? "true" : "false", v->csr[17], v->csr[0],
+               v->local[0x23]);
+        printf("%02x", s->data[0x2537b1 - s->data_base]);
+    } else {
+        printf(",\"ram\":\"");
+    }
+    for (i = 0; !s->sony && i < s->data_len; i++) {
         printf("%02x", s->data[i]);
     }
     printf("\"}\n");
@@ -107,6 +128,8 @@ static void compare(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b)
                | (((a ^ b) & (a ^ v)) >> 31 ? O : 0);
 }
 
+#include "sony.c.inc"
+
 static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
                 bool *has_literal, uint32_t literal)
 {
@@ -125,7 +148,10 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         return;
     }
     if (slot1 && (w & ~0xfcU) == 0x46803a03) {
-        write_link(s, t, reg(s, y));
+        write_link(s, t, reg(s, y) & (s->sony ? ~7U : ~0U));
+        return;
+    }
+    if (s->sony && sony_alu(s, t, w, slot1)) {
         return;
     }
     if (slot1 && (op == 0x4e0 || op == 0x560 || op == 0x5e0 ||
@@ -192,6 +218,7 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         break;
     case 0x183:
     case 0x1a3:
+    case 0x1e3:
     case 0x1bb:
     case 0x1f3:
         if (!*has_literal || slot1 || (w & 255)) {
@@ -199,6 +226,11 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         }
         *has_literal = false;
         a = reg(s, x);
+        if (op == 0x1e3) {
+            v = a & literal;
+            compare(s, t, v, 0);
+            break;
+        }
         if (op == 0x1f3) {
             compare(s, t, a, literal);
         }
@@ -227,6 +259,9 @@ static void lsu(CPUTM5State *s, Delta *t, uint32_t w)
     int i;
 
     if (w == 0x03b00600) {
+        return;
+    }
+    if (s->sony && sony_lsu(s, t, w)) {
         return;
     }
     if ((op != 0x40 && op != 0x50 && op != 0x44) || (w & 3) != 3) {
@@ -277,7 +312,44 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     unsigned cc = (w >> 25) & 15;
     bool take, lt;
 
-    if (w == 0 || w == 0x02000000) {
+    if (s->sony && (w == 0x8280018b || w == 0x8280018c ||
+                    w == 0x80800104 || w == 0x80800116 ||
+                    w == 0x808001a8 || w == 0x808001bc ||
+                    w == 0xa48001c2 || w == 0xaa80012e ||
+                    w == 0xaa800140 || w == 0x8080013a || w == 0xaa800158 ||
+                    w == 0x8080007e || w == 0x808000a2 || w == 0xa880007c ||
+                    w == 0x8080007d)) {
+        if (s->sony->installed <= (target >> 3)) {
+            finish(s, "uninstalled-code", 2);
+        }
+        if (w >> 29 == 5) {
+            if (!(s->flags & VALID)) {
+                finish(s, "uninitialized-flags", 2);
+            }
+            if ((cc == 2 && !(s->flags & C)) || (cc == 5 && (s->flags & Z)) ||
+                (cc == 4 && !(s->flags & Z))) {
+                return;
+            }
+        }
+        target += SONY_IRAM;
+    } else if (s->sony && (w >> 23 == 0x1d0 || w >> 23 == 0x1d8)) {
+        if (!s->sony->csr_valid[0]) {
+            finish(s, "unmodeled-csr", 2);
+        }
+        if (s->sony->csr[0] & (cc == 6 ? 65 : 64)) {
+            t->pc = target;
+        }
+        return;
+    } else if (s->sony && (w == 0x28000000 || w == 0x29000000 ||
+                           w == 0x2a000000 || w == 0x2c000000 || w == 0x2e000000)) {
+        if (!(s->flags & VALID)) {
+            finish(s, "uninitialized-flags", 2);
+        }
+        if (!!(s->flags & ((cc & 2) ? (Z | C) : Z)) == (cc & 1)) {
+            return;
+        }
+        target = read_link(s);
+    } else if (w == 0 || w == 0x02000000) {
         target = read_link(s);
         if (target & 7) {
             finish(s, "pc-alignment", 2);
@@ -342,7 +414,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     if (second) {
         alu(s, &t, form ? a : c, true, &literal, 0);
     }
-    if (literal && a != NOP) {
+    if (literal && a != NOP && (!s->sony || a)) {
         finish(s, "unconsumed-literal", 2);
     }
     if (form == 0 || form == 1) {
@@ -353,6 +425,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     }
 
     /* No effect is published before all slots have succeeded. */
+    if (s->sony) {
+        sony_publish(s, &t, a, b, c, d, form ? 8 : 16);
+    }
     for (i = 0; i < 62; i++) {
         if (t.writes & (1ULL << i)) {
             s->r[i] = t.r[i];
@@ -378,6 +453,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         }
         s->pending = 0;
         s->commits++;
+    }
+    if (s->sony && !s->sony->seeded && s->pc == 0x11ae10) {
+        sony_interpreter(s);
     }
     if (s->pc == s->stop) {
         finish(s, "boundary", 0);
