@@ -6,6 +6,9 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
+#include "hw/core/irq.h"
+#include "hw/vaio-ec.h"
+#include "hw/isa/isa.h"
 #include "system/address-spaces.h"
 #include "target/tm5/cpu.h"
 
@@ -13,7 +16,14 @@ typedef struct {
     MachineState parent_obj;
     uint32_t config[6];
     unsigned supplied;
+    uint16_t inputs;
 } SonyMachineState;
+
+static void vaio_isa_line(void *opaque, int line, int level)
+{
+    SonyMachineState *ms = opaque;
+    ms->inputs = deposit32(ms->inputs, line, 1, !!level);
+}
 
 /* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
 static const uint32_t *native_config(SonyMachineState *ms)
@@ -127,6 +137,9 @@ static void vaio_init(MachineState *ms)
     s->sony->code = memory_region_get_ram_ptr(code);
     memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);
     memory_region_set_readonly(code, true);
+    ISABus *isa = isa_bus_new(NULL, get_system_memory(), get_system_io(), &error_fatal);
+    isa_bus_register_input_irqs(isa, qemu_allocate_irqs(vaio_isa_line, ms, ISA_NUM_IRQS));
+    vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
 }
 
 static void vaio_class_init(MachineClass *mc)

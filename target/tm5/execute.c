@@ -9,6 +9,7 @@
 #include "system/runstate.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/ioport.h"
 
 #define NOP 0x14b00000
 #define VALID 16
@@ -35,6 +36,8 @@ typedef struct Delta {
     uint32_t link;
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
+    bool parallel_flags;
+    uint32_t parallel_flags_value;
     bool wide_out, config_read, config_write;
     bool dram_read, dram_write;
     bool descriptor_read, descriptor_load;
@@ -409,7 +412,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
 
     unsigned type = w >> 24;
 
-    if (s->sony && ((w >> 23) == 0x102 || (w >> 23) == 0x106 || w == 0x01000000)) {
+    if (s->sony && ((w >> 23) == 0x102 || (w >> 23) == 0x106 ||
+                    w == 0x81800104 || w == 0x01000000)) {
         if (t->csr_write && t->csr == 59) {
             finish(s, "from-collision", 2);
         }
@@ -417,7 +421,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     }
 
     if (s->sony && (w & 0x800000) &&
-        (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
+        (type == 0x80 || type == 0x82 || w == 0x81800104 || type == 0xa4 || type == 0xa8 ||
          type == 0xaa || type == 0xb2 || type == 0xb8 || type == 0xba ||
          type == 0xbc || type == 0xbe || type == 0xe8 || type == 0xea || type == 0xec ||
          type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
@@ -575,7 +579,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     bool literal = (form == 0 && !(b >> 31)) ||
                    (form == 2 && (((b >> 20) & 0x183) == 0x183 ||
                                   ((b >> 20) & 0x1ff) == 0x182 ||
+                                  ((b >> 20) & 0x1ff) == 0x19e ||
                                   ((b >> 20) & 0x1ff) == 0x1a6 ||
+                                  ((b >> 20) & 0x1ff) == 0x1b2 ||
                                   ((b >> 20) & 0x1ff) == 0x1b6 ||
                                   ((b >> 20) & 0x1ff) == 0x1ba ||
                                   ((b >> 20) & 0x1ff) == 0x1e2 ||

@@ -1,1 +1,2 @@
-# Minimal native bundle test machine, no optional devices.
+CONFIG_ISA_BUS=y
+CONFIG_PCKBD=y

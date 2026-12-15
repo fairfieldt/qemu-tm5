@@ -2,60 +2,14 @@
 #include "hw/vaio.h"
 #include "hw/rtc/mc146818rtc.h"
 #include "system/reset.h"
-#include "hw/input/i8042.h"
+#include "hw/vaio-ec.h"
 
 typedef struct VaioEC {
-    MemoryRegion ports[3], alias[2];
+    MemoryRegion ports[2];
     uint8_t pm[0x100], eeprom[256];
-    ISAKBDState *kbd;
     PCIDevice *pmu;
-    bool command;
     uint8_t smi_command;
-    uint8_t data[16];
-    unsigned left;
 } VaioEC;
-
-static uint64_t vaio_ec_read(void *opaque, hwaddr addr, unsigned size)
-{
-    VaioEC *ec = opaque;
-    uint64_t value;
-
-    if (addr == 0 && ec->left) {
-        return ec->data[--ec->left];
-    }
-    memory_region_dispatch_read(&ec->kbd->io[addr >> 2], 0, &value, MO_8,
-                                MEMTXATTRS_UNSPECIFIED);
-    return value | (addr == 4 && ec->left ? 1 : 0);
-}
-
-static void vaio_ec_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
-{
-    VaioEC *ec = opaque;
-
-    if (addr == 4) {
-        ec->command = val == 0xbe;
-        if (ec->command) {
-            return;
-        }
-    } else if (ec->command) {
-        ec->command = false;
-        if (val == 0x88) {
-            /* BIOS 72806 reads eight bytes into the controller version field. */
-            ec->left = 8;
-            memset(ec->data, ' ', ec->left);
-            ec->data[0] = 0;
-        }
-        return;
-    }
-    memory_region_dispatch_write(&ec->kbd->io[addr >> 2], 0, val, MO_8,
-                                 MEMTXATTRS_UNSPECIFIED);
-}
-
-static const MemoryRegionOps vaio_ec_ops = {
-    .read = vaio_ec_read, .write = vaio_ec_write,
-    .valid = { .min_access_size = 1, .max_access_size = 1 },
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
 
 static void vaio_smi(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
@@ -109,21 +63,14 @@ static void vaio_ec_init(MachineState *machine)
 
     /* The firmware has a first-boot initialization path for erased cells. */
     memset(ec->eeprom, 0xff, sizeof(ec->eeprom));
-    memory_region_init_io(&ec->ports[2], OBJECT(machine), &vaio_pm_ops, ec,
+    memory_region_init_io(&ec->ports[1], OBJECT(machine), &vaio_pm_ops, ec,
                           "vaio.pm", sizeof(ec->pm));
-    memory_region_add_subregion_overlap(get_system_io(), 0x8000, &ec->ports[2], 5);
+    memory_region_add_subregion_overlap(get_system_io(), 0x8000, &ec->ports[1], 5);
     ec->pmu = pci_find_device(PC_MACHINE(machine)->pcibus, 0, PCI_DEVFN(0x11, 0));
-    memory_region_init_io(&ec->ports[1], OBJECT(machine), &vaio_smi_ops, ec,
+    memory_region_init_io(&ec->ports[0], OBJECT(machine), &vaio_smi_ops, ec,
                           "vaio.smi", 1);
-    memory_region_add_subregion_overlap(get_system_io(), 0xb1, &ec->ports[1], 5);
-    ec->kbd = I8042(object_resolve_path_type("", TYPE_I8042, NULL));
-    memory_region_init_io(ec->ports, OBJECT(machine), &vaio_ec_ops, ec, "vaio.ec", 5);
-    for (unsigned i = 0; i < 2; i++) {
-        MemoryRegion *port = &ec->alias[i];
-        memory_region_init_alias(port, OBJECT(machine), "vaio.ec-port",
-                                 ec->ports, 4 * i, 1);
-        memory_region_add_subregion_overlap(get_system_io(), 0x60 + 4 * i, port, 5);
-    }
+    memory_region_add_subregion_overlap(get_system_io(), 0xb1, &ec->ports[0], 5);
+    vaio_keyboard_init(machine, I8042(object_resolve_path_type("", TYPE_I8042, NULL)));
 }
 
 #define TYPE_VAIO_PCI "vaio-config"
