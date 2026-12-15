@@ -91,7 +91,8 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         }
         printf("\",\"page_flags\":\"");
         for (i = 0; i < 128; i++) {
-            printf("%02x", s->data[0x27c080 + i]);
+            uint32_t base = v->local[0x5f] == 0x258b80 ? 0x258b80 : 0x27c000;
+            printf("%02x", s->data[base + 0x80 + i]);
         }
         printf("\"");
         printf(",\"saved\":[");
@@ -482,7 +483,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         if (target & 7) {
             finish(s, "pc-alignment", 2);
         }
-    } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
+    } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
                ((w & 0xfd800000) == 0xe9000000 ||
                 (w & 0xfd800000) == 0xe5000000)) {
         if (sony_condition(s, cc)) {
@@ -490,7 +491,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = target;
         }
         return;
-    } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
+    } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
                (w & 0xfd800000) == 0xa9000000) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
@@ -563,9 +564,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         finish(s, "unmapped", 2);
     }
     if (s->sony && t.pc > SONY_IRAM + 0x2000 &&
-        (s->pc < SONY_POOL_BASE ||
-         !s->sony->published[(s->pc - SONY_POOL_BASE) / 32] ||
-         !s->sony->published[(t.pc - 1 - SONY_POOL_BASE) / 32])) {
+        (s->pc < s->sony->pool_base || t.pc > s->sony->pool_end ||
+         !s->sony->published[(s->pc - SONY_WARM_BASE) / 32] ||
+         !s->sony->published[(t.pc - 1 - SONY_WARM_BASE) / 32])) {
         finish(s, "uninstalled-code", 2);
     }
     if (s->sony && s->pc >= SONY_IRAM && s->pc < SONY_IRAM + 0x2000 &&
@@ -609,7 +610,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         alu(s, &t, form ? a : c, true, &literal, 0);
     }
     if (literal && a != NOP && (!s->sony || a) &&
-        !(s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END && a == 0xdeadbabe)) {
+        !(s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end && a == 0xdeadbabe)) {
         finish(s, "unconsumed-literal", 2);
     }
     if (form == 0 || form == 1) {

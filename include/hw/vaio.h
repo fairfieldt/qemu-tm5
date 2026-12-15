@@ -2,6 +2,31 @@
 #ifndef HW_VAIO_H
 #define HW_VAIO_H
 
+/* PM 40..47. Synchronous byte protocol used by the two Sony machines. */
+static inline void vaio_pm_store(uint8_t *pm, uint8_t *eeprom, unsigned addr,
+                                 uint64_t val, unsigned size)
+{
+    if (addr == 0x40) {
+        pm[0x40] = 4;
+    } else if (addr == 0x41 && val == 4) {
+        pm[0x40] = 0x80;
+    } else if (addr == 0x42) {
+        /* EB297 and EB61A poll byte transactions at wire address AE/AF. */
+        if ((pm[0x43] & 0xfe) == 0xae && pm[0x41] == 0x20) {
+            if (pm[0x43] & 1) {
+                pm[0x44] = eeprom[pm[0x47]];
+            } else {
+                eeprom[pm[0x47]] = pm[0x44];
+            }
+            pm[0x40] = 0x14;
+        } else {
+            pm[0x40] = 0x10;
+        }
+    } else {
+        stn_le_p(pm + addr, size, val);
+    }
+}
+
 /* M7101 matching the early Phoenix path. The PCI framework initializes the
  * header separately on the i386 machine. */
 static inline void vaio_pmu_reset(uint8_t *cfg)

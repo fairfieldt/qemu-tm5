@@ -108,9 +108,11 @@ static void vaio_init(MachineState *ms)
            sizeof(s->sony->config));
     s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
     s->start = SONY_CMS;
-    s->end = SONY_POOL_END;
+    s->end = SONY_OEM;
+    s->sony->pool_base = SONY_POOL_BASE;
+    s->sony->pool_end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 40000000;
+    s->budget = 60000000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 16 << 20;

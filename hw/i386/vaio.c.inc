@@ -93,27 +93,8 @@ static uint64_t vaio_pm_read(void *opaque, hwaddr addr, unsigned size)
 static void vaio_pm_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     VaioEC *ec = opaque;
-    uint8_t *pm = ec->pm;
 
-    if (addr == 0x40) {
-        pm[0x40] = 4;
-    } else if (addr == 0x41 && val == 4) {
-        pm[0x40] = 0x80;
-    } else if (addr == 0x42) {
-        /* EB297 and EB61A poll byte transactions at wire address AE/AF. */
-        if ((pm[0x43] & 0xfe) == 0xae && pm[0x41] == 0x20) {
-            if (pm[0x43] & 1) {
-                pm[0x44] = ec->eeprom[pm[0x47]];
-            } else {
-                ec->eeprom[pm[0x47]] = pm[0x44];
-            }
-            pm[0x40] = 0x14;
-        } else {
-            pm[0x40] = 0x10;
-        }
-    } else {
-        stn_le_p(pm + addr, size, val);
-    }
+    vaio_pm_store(ec->pm, ec->eeprom, addr, val, size);
 }
 
 static const MemoryRegionOps vaio_pm_ops = {

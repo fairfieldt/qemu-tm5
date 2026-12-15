@@ -15,24 +15,27 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 #define SONY_CMS 0x8e000
 #define SONY_OEM 0xeff000
 #define SONY_LENGTH 0x11c821
+#define SONY_WARM_BASE 0x2a4000U
 #define SONY_POOL_PAGES 64U
 #define SONY_POOL_END 0x304000U
 #define SONY_POOL_BASE (SONY_POOL_END - SONY_POOL_PAGES * 4096U)
 
 typedef struct SonyTM5 {
     uint8_t *code;
-    bool published[SONY_POOL_PAGES * 4096 / 32];
+    bool published[(SONY_OEM - SONY_WARM_BASE) / 32];
+    uint32_t pool_base, pool_end;
     uint32_t clock_origin, cache_queries, clock_offset;
     uint64_t idle;
     uint32_t s48, s56;
     uint32_t bounds[2];
-    bool arena;
+    bool arena, arena_setup;
     uint32_t iram_base, iram_length, iram_cursor;
     uint8_t *remap;
     uint32_t remap_reads, remap_writes;
     bool config_override;
     GHashTable *tags;
     uint8_t pmu[256], isa[256];
+    uint8_t pm[256], eeprom[256];
     bool pmu_valid[256], isa_valid[256];
     uint32_t dispatch;
     uint32_t ext[64];
