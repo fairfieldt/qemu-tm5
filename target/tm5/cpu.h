@@ -70,6 +70,9 @@ typedef struct SonyTM5 {
     bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
     bool seeded;
     GChecksum *path;
+    uint8_t ide[256];
+    uint16_t fp_control;
+    uint32_t fp_status;
 } SonyTM5;
 
 typedef struct CPUArchState {

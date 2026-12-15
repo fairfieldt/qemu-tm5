@@ -472,12 +472,13 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = read_link(s);
         }
         return;
-    } else if (s->sony && (w == 0x26000000 || w == 0x28000000 || w == 0x29000000 ||
+    } else if (s->sony && (w == 0x24000000 || w == 0x26000000 ||
+                           w == 0x28000000 || w == 0x29000000 ||
                            w == 0x2a000000 || w == 0x2c000000 || w == 0x2e000000)) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
-        if (!!(s->flags & (cc == 3 ? C : (cc & 2) ? (Z | C) : Z)) == (cc & 1)) {
+        if (!!(s->flags & (cc < 4 ? C : (cc & 2) ? (Z | C) : Z)) == (cc & 1)) {
             return;
         }
         t->pc = read_link(s);
@@ -580,10 +581,12 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
                    (form == 2 && (((b >> 20) & 0x183) == 0x183 ||
                                   ((b >> 20) & 0x1ff) == 0x182 ||
                                   ((b >> 20) & 0x1ff) == 0x19e ||
+                                  ((b >> 20) & 0x1ff) == 0x1a2 ||
                                   ((b >> 20) & 0x1ff) == 0x1a6 ||
                                   ((b >> 20) & 0x1ff) == 0x1b2 ||
                                   ((b >> 20) & 0x1ff) == 0x1b6 ||
                                   ((b >> 20) & 0x1ff) == 0x1ba ||
+                                  ((b >> 20) & 0x1ff) == 0x1be ||
                                   ((b >> 20) & 0x1ff) == 0x1e2 ||
                                   ((b >> 20) & 0x1ff) == 0x1f2));
     bool second = form != 3 && !(form == 2 && literal);

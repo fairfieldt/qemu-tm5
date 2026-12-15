@@ -134,17 +134,7 @@ static void vaio_reset(void *opaque)
     pci_set_word(isa->config + 2, 0x1533);
     pci_set_word(isa->config + 0x2c, 0x104d);
     pci_set_word(isa->config + 0x2e, 0x80ec);
-    pci_set_word(ide->config, 0x10b9);
-    pci_set_word(ide->config + 2, 0x5229);
-    pci_set_word(ide->config + 8, 0xa0c4);
-    pci_set_word(ide->config + 0x2c, 0x104d);
-    pci_set_word(ide->config + 0x2e, 0x80ec);
-    pci_set_long(ide->config + 0x20, 0x1401);
-    ide->config[PCI_INTERRUPT_PIN] = 1;
-    ide->config[0x50] = 3;
-    ide->config[0x52] = 0;
-    ide->config[0x53] = 0x8b;
-    ide->config[0x58] = 2;
+    vaio_ide_reset(ide->config);
     vaio_pmu_reset(pmu->config);
     for (unsigned i = 0; i < sizeof(vaio_cmos); i++) {
         mc146818rtc_set_cmos_data(rtc, 0x10 + i, vaio_cmos[i]);
@@ -191,8 +181,7 @@ static void vaio_pc_init(MachineState *machine)
     pci_set_word(mem->config + 2, 0x7101);
     pci_set_word(mem->config + PCI_CLASS_DEVICE, 0);
     for (int r = 0x42; r <= 0x53; r++) {
-        if (r == 0x42 || r == 0x43 || (r >= 0x48 && r <= 0x4b) ||
-            r == 0x4d || r >= 0x51) {
+        if (vaio_pmu_w1c(r)) {
             mem->w1cmask[r] = 0xff;
             mem->wmask[r] = 0;
         }

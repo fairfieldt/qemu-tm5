@@ -7,7 +7,10 @@
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
+#include "hw/dma/i8257.h"
+#include "hw/intc/i8259.h"
 #include "hw/vaio-ec.h"
+#include "hw/vaio.h"
 #include "hw/isa/isa.h"
 #include "system/address-spaces.h"
 #include "target/tm5/cpu.h"
@@ -16,13 +19,13 @@ typedef struct {
     MachineState parent_obj;
     uint32_t config[6];
     unsigned supplied;
-    uint16_t inputs;
+    bool intr;
 } SonyMachineState;
 
-static void vaio_isa_line(void *opaque, int line, int level)
+static void vaio_intr(void *opaque, int line, int level)
 {
     SonyMachineState *ms = opaque;
-    ms->inputs = deposit32(ms->inputs, line, 1, !!level);
+    ms->intr = level != 0;
 }
 
 /* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
@@ -113,6 +116,7 @@ static void vaio_init(MachineState *ms)
     }
     s = cpu_env(cpu_create(ms->cpu_type));
     s->sony = g_new0(SonyTM5, 1);
+    vaio_ide_reset(s->sony->ide);
     s->sony->config_override = ((SonyMachineState *)ms)->supplied >= 4;
     memcpy(s->sony->config, native_config((SonyMachineState *)ms),
            sizeof(s->sony->config));
@@ -138,7 +142,8 @@ static void vaio_init(MachineState *ms)
     memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);
     memory_region_set_readonly(code, true);
     ISABus *isa = isa_bus_new(NULL, get_system_memory(), get_system_io(), &error_fatal);
-    isa_bus_register_input_irqs(isa, qemu_allocate_irqs(vaio_isa_line, ms, ISA_NUM_IRQS));
+    isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, ms, 0)));
+    i8257_dma_init(OBJECT(ms), isa, false);
     vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
 }
 

@@ -30,6 +30,27 @@ static inline void vaio_pm_store(uint8_t *pm, uint8_t *eeprom, unsigned addr,
     }
 }
 
+/* PCI identification and resources from XP Pci.bin. The i386 machine
+ * has a PIIX IDE function behind this profile. */
+static inline void vaio_ide_reset(uint8_t *cfg)
+{
+    stl_le_p(cfg, 0x522910b9);
+    stw_le_p(cfg + 8, 0xa0c4);
+    stl_le_p(cfg + 0x2c, 0x80ec104d);
+    stl_le_p(cfg + 0x20, 0x1401);
+    cfg[0x3d] = 1;
+    cfg[0x50] = 3;
+    cfg[0x52] = 0;
+    cfg[0x53] = 0x8b;
+    cfg[0x58] = 2;
+}
+
+static inline bool vaio_pmu_w1c(unsigned r)
+{
+    return r == 0x42 || r == 0x43 || (r >= 0x48 && r <= 0x4b) ||
+           r == 0x4d || (r >= 0x51 && r <= 0x53);
+}
+
 /* M7101 matching the early Phoenix path. The PCI framework initializes the
  * header separately on the i386 machine. */
 static inline void vaio_pmu_reset(uint8_t *cfg)
