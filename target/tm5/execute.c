@@ -10,6 +10,7 @@
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/ioport.h"
+#include "hw/intc/i8259.h"
 
 #define NOP 0x14b00000
 #define VALID 16
@@ -51,6 +52,9 @@ typedef struct Delta {
     uint64_t wide_value;
     uint16_t wide_high;
     bool out8, in8;
+    bool out16, in16, out32, in32;
+    uint32_t port_dword;
+    uint16_t port_word;
     uint8_t rtc;
     uint16_t port;
 } Delta;
@@ -422,7 +426,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
 
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || w == 0x81800104 || type == 0xa4 || type == 0xa8 ||
-         type == 0xaa || type == 0xb2 || type == 0xb8 || type == 0xba ||
+         type == 0xaa || type == 0xae || type == 0xb2 || type == 0xb8 || type == 0xba ||
          type == 0xbc || type == 0xbe || type == 0xe8 || type == 0xea || type == 0xec ||
          type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
         if (s->sony->iram_cursor || (target & ~0x1fffU) != s->sony->iram_base) {
@@ -437,7 +441,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
                 finish(s, "uninitialized-flags", 2);
             }
             lt = !!(s->flags & S) != !!(s->flags & O);
-            take = cc == 2 ? (s->flags & C) : cc < 8 ? (s->flags & Z) :
+            take = cc == 2 ? (s->flags & C) : cc < 8 ? (s->flags & (cc == 7 ? C | Z : Z)) :
                    cc == 9 ? (s->flags & S) : lt || ((cc & 2) && (s->flags & Z));
             if (take == !!(cc & 1)) {
                 return;
@@ -463,12 +467,12 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = read_link(s);
         }
         return;
-    } else if (s->sony && (w == 0x3c000000 || w == 0x3a000000 || w == 0x3e000000)) {
+    } else if (s->sony && !(w & 0x1ffffff) && w >= 0x38000000 && w <= 0x3e000000) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
         lt = !!(s->flags & S) != !!(s->flags & O);
-        if (w == 0x3a000000 ? !lt : (!!(lt || (s->flags & Z)) != (cc & 1))) {
+        if (!!(lt || ((cc & 2) && (s->flags & Z))) != (cc & 1)) {
             t->pc = read_link(s);
         }
         return;
@@ -515,6 +519,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
                ((w & 0xfd800000) == 0xe9000000 ||
                 (w & 0xfd800000) == 0xed000000 ||
                 (w & 0xfd800000) == 0xf9000000 ||
+                (w & 0xfd800000) == 0xfd000000 ||
                 (w & 0xfd800000) == 0xf1000000 ||
                 (w & 0xfd800000) == 0xe5000000)) {
         if (sony_condition(s, cc)) {
@@ -564,6 +569,15 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = target;
         }
         return;
+    } else if (s->sony && (w >> 23) == 0x110 && s->pc >= s->sony->pool_base &&
+               target < s->sony->pool_end &&
+               (target == s->pc + 40 || target == s->pc + 48) &&
+               ldl_le_p(s->sony->code + target - 8) == 0x81016a2e &&
+               (ldl_le_p(s->sony->code + target - 4) >> 20) == 0x66b) {
+        /* Generated crossing-page side exit. Match the paired page check. */
+        if ((reg(s, 32) >> 12) != (ldl_le_p(s->sony->code + target - 4) & 0xfffff)) {
+            return;
+        }
     } else if ((w >> 23) != 0x100 && (w >> 23) != 0x104 &&
                !(s->sony && ((w >> 23) == 0x102 || (w >> 23) == 0x106))) {
         finish(s, "unknown-branch", 2);
@@ -721,7 +735,20 @@ publish:
     }
     if (commit) {
         for (i = 0; i < s->pending; i++) {
-            if (s->sony && (s->addr[i] & 0x80000000U)) {
+            if (s->sony && (s->addr[i] & 0x40000000U)) {
+                /* VGA writes are MMIO, delivered in order only at commit. */
+                MemTxResult tx;
+                uint8_t bytes[4];
+                stl_le_p(bytes, s->value[i]);
+                {
+                    BQL_LOCK_GUARD();
+                    tx = address_space_write(s->sony->pci_mem, s->addr[i] & 0x3fffffff,
+                                             MEMTXATTRS_UNSPECIFIED, bytes, s->missing[i]);
+                }
+                if (tx != MEMTX_OK) {
+                    finish(s, "vga-store", 2);
+                }
+            } else if (s->sony && (s->addr[i] & 0x80000000U)) {
                 g_hash_table_insert(s->sony->guest_words, GUINT_TO_POINTER(s->addr[i]),
                                     GUINT_TO_POINTER(s->value[i]));
                 gpointer mask = GUINT_TO_POINTER(s->addr[i] + 1);

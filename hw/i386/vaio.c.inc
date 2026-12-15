@@ -15,9 +15,7 @@ static void vaio_smi(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     VaioEC *ec = opaque;
 
-    /* The table at A5EDC maps bit 6 of status 43 to the software SMI. */
-    ec->smi_command = val;
-    ec->pmu->config[0x43] |= 0x40;
+    vaio_smi_latch(ec->pmu->config, &ec->smi_command, val);
     pc_acpi_smi_interrupt(first_cpu, 0, 1);
 }
 
@@ -124,7 +122,7 @@ static void vaio_reset(void *opaque)
     pci_set_word(host->config + 2, 0x0395);
     host->config[PCI_HEADER_TYPE] |= PCI_HEADER_TYPE_MULTI_FUNCTION;
     host->config[0xa1] = 6;
-    host->config[0x4b] = 7;
+    pci_set_word(host->config + 0x4a, VAIO_TOM);
     host->config[0x4d] = 1;
     host->config[0x4e] = 0x10;
     host->config[0x4f] = 4;
@@ -157,7 +155,7 @@ static void vaio_pc_init(MachineState *machine)
     PCMachineState *pc = PC_MACHINE(machine);
     PCIDevice *host, *mem;
 
-    if (machine->ram_size != 112 * MiB || !pc->i8042_enabled) {
+    if (machine->ram_size != (VAIO_TOM << 16) || !pc->i8042_enabled) {
         error_report("vaio-c1msx requires 112 MiB visible RAM and i8042");
         exit(1);
     }
@@ -202,7 +200,7 @@ static void vaio_options(MachineClass *mc)
 {
     pc_i440fx_machine_options(mc);
     mc->desc = "Sony VAIO C1MSX experimental Phoenix platform (x86)";
-    mc->default_ram_size = 112 * MiB;
+    mc->default_ram_size = VAIO_TOM << 16;
     mc->max_cpus = 1;
     mc->default_cpu_type = X86_CPU_TYPE_NAME("pentium3");
 }

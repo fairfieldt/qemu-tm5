@@ -7,6 +7,9 @@
 /* G E09A5..E0D87 probes the first page at these two offsets. */
 static const uint32_t vaio_geometry_alias[] = { 32U << 20, 128U << 20 };
 
+/* PAB function 0, 4A..4B, captured top of guest-visible RAM. */
+#define VAIO_TOM 0x0700U
+
 /* PM 40..47. Synchronous byte protocol used by the two Sony machines. */
 static inline void vaio_pm_store(uint8_t *pm, uint8_t *eeprom, unsigned addr,
                                  uint64_t val, unsigned size)
@@ -66,6 +69,13 @@ static inline void vaio_ide_write(PCIDevice *dev, uint32_t addr, uint32_t val, i
         val = 0x1401;
     }
     pci_default_write_config(dev, addr, val, len);
+}
+
+/* A5EDC routes bit 6 at status 43 to the B1 software SMI. */
+static inline void vaio_smi_latch(uint8_t *cfg, uint8_t *command, uint8_t value)
+{
+    *command = value;
+    cfg[0x43] |= 0x40;
 }
 
 static inline bool vaio_pmu_w1c(unsigned r)

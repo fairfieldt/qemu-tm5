@@ -70,6 +70,9 @@ typedef struct SonyTM5 {
     bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
     bool seeded;
     GChecksum *path;
+    bool intr;
+    bool smi;
+    uint8_t smi_command;
     PCIBus *pci;
     AddressSpace *pci_mem;
     uint16_t fp_control;

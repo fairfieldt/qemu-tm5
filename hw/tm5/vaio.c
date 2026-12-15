@@ -23,13 +23,12 @@ typedef struct {
     MachineState parent_obj;
     uint32_t config[6];
     unsigned supplied;
-    bool intr;
 } SonyMachineState;
 
 static void vaio_intr(void *opaque, int line, int level)
 {
-    SonyMachineState *ms = opaque;
-    ms->intr = level != 0;
+    SonyTM5 *cpu = opaque;
+    qatomic_set(&cpu->intr, level != 0);
 }
 
 /* This is the external bus. The recovered CMS implements the integrated
@@ -199,7 +198,7 @@ static void vaio_init(MachineState *ms)
     s->sony->pool_base = SONY_POOL_BASE;
     s->sony->pool_end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 240000000;
+    s->budget = 400000000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 16 << 20;
@@ -215,7 +214,7 @@ static void vaio_init(MachineState *ms)
     memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);
     memory_region_set_readonly(code, true);
     ISABus *isa = isa_bus_new(NULL, get_system_memory(), get_system_io(), &error_fatal);
-    isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, ms, 0)));
+    isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, s->sony, 0)));
     i8257_dma_init(OBJECT(ms), isa, false);
     vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
     s->sony->pci = vaio_pci_init(s->sony);
