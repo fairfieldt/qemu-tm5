@@ -6,6 +6,8 @@
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-loop.h"
 #include "system/runstate.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
 
 #define NOP 0x14b00000
 #define VALID 16
@@ -22,12 +24,15 @@ typedef struct Delta {
     uint32_t publish;
     uint32_t tag_address, tag_value;
     bool tag_write;
+    uint32_t pci_address, pci_value;
+    uint8_t pci_enable;
+    bool pci_write;
     bool link_valid;
     bool from;
     uint32_t link;
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
-    uint32_t csr_value, guest, width, fetched;
+    uint32_t csr_value, guest, width, fetched, mem_k;
     uint64_t local_value;
     bool out8, in8;
     uint8_t rtc;
@@ -85,6 +90,10 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         printf("\",\"compiled\":\"");
         for (i = 0; i < 32; i++) {
             printf("%02x", v->code[0x302000 + i]);
+        }
+        printf("\",\"compiled2\":\"");
+        for (i = 0; i < 40; i++) {
+            printf("%02x", v->code[0x302020 + i]);
         }
         printf("\",\"page\":\"");
         for (i = 0; i < 4; i++) {
@@ -414,6 +423,12 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
         t->pc = read_link(s);
         return;
+    } else if (s->sony && w == 0x00400000) {
+        if (!s->sony->dispatch_valid) {
+            finish(s, "uninitialized-dispatch", 2);
+        }
+        t->pc = s->sony->dispatch;
+        return;
     } else if (w == 0 || w == 0x02000000 || (s->sony && w == 0x01000000)) {
         target = read_link(s);
         if (target & 7) {
@@ -468,7 +483,8 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     bool literal = (form == 0 && !(b >> 31)) ||
                    (form == 2 && ((b >> 20) & 0x183) == 0x183);
     bool second = form != 3 && !(form == 2 && literal);
-    Delta t = { .pc = s->pc + (form == 0 ? 16 : 8) };
+    Delta t = { .pc = s->pc + (form == 0 ? 16 : 8),
+                .mem_k = form <= 1 ? ((form ? b : d) & 3) : 0 };
     int i;
 
     if (s->pc < s->start || t.pc > s->end) {

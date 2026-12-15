@@ -2,6 +2,16 @@
 #ifndef HW_VAIO_H
 #define HW_VAIO_H
 
+/* M7101 matching the early Phoenix path. The PCI framework initializes the
+ * header separately on the i386 machine. */
+static inline void vaio_pmu_reset(uint8_t *cfg)
+{
+    cfg[0x41] = 0x40;
+    cfg[0xb5] = 0x0e;
+    cfg[0x80] = cfg[0xd1] = 0;
+    cfg[0xe0] = cfg[0xe1] = cfg[0xe2] = cfg[0xe3] = 0;
+}
+
 /* Stable bytes 10h..7fh across the two C1MSX CMOS captures. */
 static const uint8_t vaio_cmos[] = {
     0x00, 0xed, 0xf0, 0x05, 0x03, 0x80, 0x02, 0x00,

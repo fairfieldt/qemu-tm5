@@ -217,8 +217,7 @@ static void vaio_reset(void *opaque)
     ide->config[0x52] = 0;
     ide->config[0x53] = 0x8b;
     ide->config[0x58] = 2;
-    pmu->config[0xb5] = 0x0e;
-    pmu->config[0x41] = 0x40;
+    vaio_pmu_reset(pmu->config);
     for (unsigned i = 0; i < sizeof(vaio_cmos); i++) {
         mc146818rtc_set_cmos_data(rtc, 0x10 + i, vaio_cmos[i]);
     }
