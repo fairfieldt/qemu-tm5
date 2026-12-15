@@ -63,6 +63,8 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
     if (s->sony) {
         SonyTM5 *v = s->sony;
 
+        printf(",\"profile_remaining\":%u,\"cache_state\":[%u,%u,%u,%u]",
+               v->local[0x65], v->s49, v->control, v->cfg[0x92], v->cache_queries);
         printf(",\"pit\":[%u,%u,%u],\"attributes\":[%u,%u],\"host\":\"",
                v->pit_reload[0], v->pit_reload[1], v->pit_reload[2],
                v->cfg[0x31], v->cfg[0x39]);
@@ -460,12 +462,12 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
         return;
     } else if (s->sony && s->pc >= SONY_POOL_BASE && s->pc < SONY_POOL_END &&
-               (w & 0xff800000) == 0xa9000000) {
+               (w & 0xfd800000) == 0xa9000000) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
         t->from = true;
-        if (s->flags & Z) {
+        if (!!(s->flags & Z) != (cc & 1)) {
             t->pc = target;
         }
         return;
@@ -537,6 +539,29 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
          !s->sony->published[(t.pc - 1 - SONY_POOL_BASE) / 32])) {
         finish(s, "uninstalled-code", 2);
     }
+    if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
+        b == 0x8235dd00 && c == 0x4680248b && d == 0x03b00600 && reg(s, 29) == 1) {
+        /* Roll back to the preceding commit. This exact interval writes
+         * registers, flags, link and local[65] only. Enter the CMS handler. */
+        SonyTM5 *v = s->sony;
+        if (!v->lookup.valid || s->pending || v->mode != 0x1078 ||
+            !v->csr[59] || v->local[0xa4] != v->ext[48]) {
+            finish(s, "profile-context", 2);
+        }
+        memcpy(s->r, v->lookup.r, sizeof(s->r));
+        s->initialized = v->lookup.initialized;
+        s->flags = v->lookup.flags;
+        s->link = v->lookup.link;
+        s->link_valid = v->lookup.link_valid;
+        v->local[0x65] = v->lookup.count;
+        v->ext[59] = 0x040008b8;
+        v->ext[56] = 0x04000940;
+        v->lookup.valid = false;
+        put(s, &t, 48, 23);
+        t.pc = 0x11a8a0;
+        fprintf(stderr, "trap %08x %08x %08x 23\n", s->pc, SONY_IRAM + 0x8b8, t.pc);
+        goto publish;
+    }
     if (form != 1) {
         alu(s, &t, b & 0x1fffffff, false, &literal, a);
     }
@@ -557,6 +582,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         branch(s, &t, a);
     }
 
+publish:
     /* No effect is published before all slots have succeeded. */
     if (s->sony) {
         sony_publish(s, &t, a, b, c, d, form ? 8 : 16);
@@ -590,6 +616,16 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         }
         s->pending = 0;
         s->commits++;
+        if (s->sony && s->pc == SONY_IRAM + 0x8b8) {
+            SonyTM5 *v = s->sony;
+            memcpy(v->lookup.r, s->r, sizeof(s->r));
+            v->lookup.initialized = s->initialized;
+            v->lookup.flags = s->flags;
+            v->lookup.link = s->link;
+            v->lookup.link_valid = s->link_valid;
+            v->lookup.count = v->local[0x65];
+            v->lookup.valid = true;
+        }
     }
     if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 || s->pc == 0x1167e0 ||
          s->pc == 0xb3c48 || s->pc == 0xed940 || s->pc == 0xb3d30)) {

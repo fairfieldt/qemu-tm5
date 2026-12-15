@@ -38,7 +38,7 @@ static void vaio_init(MachineState *ms)
     s->start = SONY_CMS;
     s->end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 2000000;
+    s->budget = 4000000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 0x34c208;

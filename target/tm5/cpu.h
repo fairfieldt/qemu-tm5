@@ -21,12 +21,18 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 typedef struct SonyTM5 {
     uint8_t *code;
     bool published[SONY_POOL_PAGES * 4096 / 32];
-    uint32_t clock_origin;
+    uint32_t clock_origin, cache_queries;
     GHashTable *tags;
     uint8_t pmu[256], isa[256];
     bool pmu_valid[256], isa_valid[256];
     uint32_t dispatch;
-    uint32_t ext[32];
+    uint32_t ext[64];
+    /* Snapshot for the speculative interval at IRAM+8b8. */
+    struct {
+        uint32_t r[64], flags, link, count;
+        uint64_t initialized;
+        bool valid, link_valid;
+    } lookup;
     bool dispatch_valid;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;
     uint32_t dynamic, mode, cfg[256], access[2], s49;
