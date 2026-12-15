@@ -34,6 +34,7 @@ typedef struct Delta {
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
     bool wide_out, config_read, config_write;
+    uint32_t idle, iram_index;
     uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
     uint64_t local_value;
     bool wide_write;
@@ -399,8 +400,15 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
 
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
-         type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec ||
+         type == 0xaa || type == 0xb2 || type == 0xb8 || type == 0xba ||
+         type == 0xbc || type == 0xbe || type == 0xe8 || type == 0xea || type == 0xec ||
          type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
+        if (target >= 0x8000 && target < 0x8810) {
+            if (!s->sony->overlay) {
+                finish(s, "missing-overlay", 2);
+            }
+            target -= 0x8000;
+        }
         if (s->sony->installed <= (target >> 3)) {
             finish(s, "uninstalled-code", 2);
         }
@@ -408,8 +416,10 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             if (!(s->flags & VALID)) {
                 finish(s, "uninitialized-flags", 2);
             }
-            if ((cc == 2 && !(s->flags & C)) || (cc == 5 && (s->flags & Z)) ||
-                (cc == 4 && !(s->flags & Z))) {
+            lt = !!(s->flags & S) != !!(s->flags & O);
+            take = cc == 2 ? (s->flags & C) : cc < 8 ? (s->flags & Z) :
+                   cc == 9 ? (s->flags & S) : lt || ((cc & 2) && (s->flags & Z));
+            if (take == !!(cc & 1)) {
                 return;
             }
         }

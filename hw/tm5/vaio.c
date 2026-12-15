@@ -11,33 +11,38 @@
 
 typedef struct {
     MachineState parent_obj;
-    uint32_t config[3];
-    bool supplied;
+    uint32_t config[4];
+    unsigned supplied;
 } SonyMachineState;
 
 /* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
 static const uint32_t *native_config(SonyMachineState *ms)
 {
-    static const uint32_t high[] = { 0x00080000, 0x000e0000, 0x04381ad6 };
+    static const uint32_t high[4] = { 0x00080000, 0x000e0000, 0x04381ad6 };
     return ms->supplied ? ms->config : high;
 }
 
 static char *get_native_config(Object *obj, Error **errp)
 {
     const uint32_t *p = native_config((SonyMachineState *)obj);
+    if (((SonyMachineState *)obj)->supplied == 4) {
+        return g_strdup_printf("%08x:%08x:%08x:%08x", p[0], p[1], p[2], p[3]);
+    }
     return g_strdup_printf("%08x:%08x:%08x", p[0], p[1], p[2]);
 }
 
 static void set_native_config(Object *obj, const char *value, Error **errp)
 {
     SonyMachineState *ms = (SonyMachineState *)obj;
-    uint32_t config[3] = { 0 };
+    uint32_t config[4] = { 0 };
+    size_t len = strlen(value);
 
-    if (strlen(value) != 26 || value[8] != ':' || value[17] != ':') {
-        error_setg(errp, "native-config expects three dwords 045c:047c:049c");
+    if ((len != 26 && len != 35) || value[8] != ':' || value[17] != ':' ||
+        (len == 35 && value[26] != ':')) {
+        error_setg(errp, "native-config expects 045c:047c:049c[:04bc]");
         return;
     }
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < (len + 1) / 9; i++) {
         for (unsigned j = 0; j < 8; j++) {
             int digit = g_ascii_xdigit_value(value[i * 9 + j]);
             if (digit < 0) {
@@ -48,7 +53,7 @@ static void set_native_config(Object *obj, const char *value, Error **errp)
         }
     }
     memcpy(ms->config, config, sizeof(config));
-    ms->supplied = true;
+    ms->supplied = (len + 1) / 9;
 }
 
 static void vaio_init(MachineState *ms)
@@ -76,6 +81,7 @@ static void vaio_init(MachineState *ms)
     }
     s = cpu_env(cpu_create(ms->cpu_type));
     s->sony = g_new0(SonyTM5, 1);
+    s->sony->config_override = ((SonyMachineState *)ms)->supplied == 4;
     memcpy(s->sony->config, native_config((SonyMachineState *)ms),
            sizeof(s->sony->config));
     s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);

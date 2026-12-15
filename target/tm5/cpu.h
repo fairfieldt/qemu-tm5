@@ -21,7 +21,10 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 typedef struct SonyTM5 {
     uint8_t *code;
     bool published[SONY_POOL_PAGES * 4096 / 32];
-    uint32_t clock_origin, cache_queries;
+    uint32_t clock_origin, cache_queries, clock_offset;
+    uint64_t idle;
+    uint32_t s48, s56;
+    bool overlay, config_override;
     GHashTable *tags;
     uint8_t pmu[256], isa[256];
     bool pmu_valid[256], isa_valid[256];
@@ -36,7 +39,7 @@ typedef struct SonyTM5 {
     bool dispatch_valid;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;
     uint32_t dynamic, mode, cfg[256], access[2], s49;
-    uint32_t config[3]; /* Space 6 dwords 045c, 047c and 049c. */
+    uint32_t config[4]; /* Space 6 dwords 045c, 047c, 049c and 04bc. */
     bool cfg_valid[256];
     uint32_t scratch[256];
     uint64_t wide[64];
