@@ -9,6 +9,48 @@
 #include "system/address-spaces.h"
 #include "target/tm5/cpu.h"
 
+typedef struct {
+    MachineState parent_obj;
+    uint32_t config[3];
+    bool supplied;
+} SonyMachineState;
+
+/* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
+static const uint32_t *native_config(SonyMachineState *ms)
+{
+    static const uint32_t high[] = { 0x00080000, 0x000e0000, 0x04381ad6 };
+    return ms->supplied ? ms->config : high;
+}
+
+static char *get_native_config(Object *obj, Error **errp)
+{
+    const uint32_t *p = native_config((SonyMachineState *)obj);
+    return g_strdup_printf("%08x:%08x:%08x", p[0], p[1], p[2]);
+}
+
+static void set_native_config(Object *obj, const char *value, Error **errp)
+{
+    SonyMachineState *ms = (SonyMachineState *)obj;
+    uint32_t config[3] = { 0 };
+
+    if (strlen(value) != 26 || value[8] != ':' || value[17] != ':') {
+        error_setg(errp, "native-config expects three dwords 045c:047c:049c");
+        return;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        for (unsigned j = 0; j < 8; j++) {
+            int digit = g_ascii_xdigit_value(value[i * 9 + j]);
+            if (digit < 0) {
+                error_setg(errp, "native-config expects eight hex digits per word");
+                return;
+            }
+            config[i] = (config[i] << 4) | digit;
+        }
+    }
+    memcpy(ms->config, config, sizeof(config));
+    ms->supplied = true;
+}
+
 static void vaio_init(MachineState *ms)
 {
     g_autofree char *sha = NULL;
@@ -34,6 +76,8 @@ static void vaio_init(MachineState *ms)
     }
     s = cpu_env(cpu_create(ms->cpu_type));
     s->sony = g_new0(SonyTM5, 1);
+    memcpy(s->sony->config, native_config((SonyMachineState *)ms),
+           sizeof(s->sony->config));
     s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
     s->start = SONY_CMS;
     s->end = SONY_POOL_END;
@@ -78,6 +122,9 @@ static void vaio_class_init(MachineClass *mc)
     mc->no_cdrom = true;
     mc->no_parallel = true;
     mc->no_serial = true;
+    object_class_property_add_str(OBJECT_CLASS(mc), "native-config",
+                                  get_native_config, set_native_config);
 }
 
-DEFINE_MACHINE("vaio-c1msx", vaio_class_init)
+DEFINE_MACHINE_EXTENDED("vaio-c1msx", MACHINE, SonyMachineState,
+                        vaio_class_init, false, NULL)

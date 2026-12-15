@@ -32,6 +32,7 @@ typedef struct Delta {
     uint32_t link;
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
+    bool wide_out, config_read, config_write;
     uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
     uint64_t local_value;
     bool out8, in8;

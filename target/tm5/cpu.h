@@ -36,6 +36,7 @@ typedef struct SonyTM5 {
     bool dispatch_valid;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;
     uint32_t dynamic, mode, cfg[256], access[2], s49;
+    uint32_t config[3]; /* Space 6 dwords 045c, 047c and 049c. */
     bool cfg_valid[256];
     uint32_t scratch[256];
     uint64_t wide[64];
