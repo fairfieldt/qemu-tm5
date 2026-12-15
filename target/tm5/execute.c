@@ -375,6 +375,11 @@ static void lsu(CPUTM5State *s, Delta *t, uint32_t w)
     }
     if (op == 0x40 && (x == 1 || x == 17)) {
         off = addr - s->rom_base;
+        if (s->sony && x == 17 && addr >= 0xfff80000) {
+            /* N ab608 reads the selected CMS bank's footer through the
+             * native X-Bus alias. The x86 top alias selects Phoenix. */
+            off = addr - 0xfff80000;
+        }
         if (off >= s->rom_len) {
             finish(s, "unmapped", 2);
         }
@@ -427,7 +432,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || w == 0x81800104 || type == 0xa4 || type == 0xa8 ||
          type == 0xaa || type == 0xae || type == 0xb2 || type == 0xb8 || type == 0xba ||
-         type == 0xbc || type == 0xbe || type == 0xe8 || type == 0xea || type == 0xec ||
+         type == 0xbc || type == 0xbe || type == 0xe6 || type == 0xe8 || type == 0xea || type == 0xec ||
          type == 0xee || type == 0xf8 || type == 0xfc || type == 0xfe)) {
         if (s->sony->iram_cursor || (target & ~0x1fffU) != s->sony->iram_base) {
             finish(s, "missing-overlay", 2);
@@ -503,6 +508,19 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
         t->from = true;
         t->pc = SONY_IRAM + 0x850;
+        return;
+    } else if (s->sony && w == 0x04800000 && s->pc == 0x11aca8) {
+        SonyTM5 *v = s->sony;
+        if (v->s49 != 0x403 || v->ext[59] != 0x124bf0 || v->s48 || v->s56 ||
+            s->pending || !v->csr_valid[1] || ldl_le_p(s->data + 0x24e210)) {
+            finish(s, "timer-return", 2);
+        }
+        t->pc = v->ext[59];
+        t->flags = v->csr[1];
+        t->csr_write = true;
+        t->csr = 64 + 49;
+        t->csr_value = 3;
+        fprintf(stderr, "longrun-resume %08x %08x\n", s->pc, t->pc);
         return;
     } else if (s->sony && w == 0x00400000) {
         if (!s->sony->dispatch_valid) {
@@ -628,10 +646,13 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     bool unassigned = s->sony && a == 0x134f8003 && b == 0x34400073 &&
                       reg(s, 28) == (VAIO_TOM << 16) &&
                       sony_unassigned_probe(s, reg(s, 28), 4);
-    if (unassigned || (s->sony && s->pc == 0xa2760 && a == 0x45000000 &&
+    bool constraint = s->sony && a == 0x0233d400 && b == 0x4233d601 &&
+                      s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
+                      (reg(s, 20) != 0 || reg(s, 22) != 1);
+    if (constraint || unassigned || (s->sony && s->pc == 0xa2760 && a == 0x45000000 &&
                        b == 0x4207a4ff && reg(s, 36))) {
         SonyTM5 *v = s->sony;
-        uint32_t from = unassigned ? s->pc : reg(s, 36);
+        uint32_t from = unassigned || constraint ? s->pc : reg(s, 36);
         if (unassigned && (v->output.ip + 8 != from ||
                            reg(s, 7) != reg(s, 28) || reg(s, 10) ||
                            reg(s, 26) != reg(s, 28) + 4 || reg(s, 11) != 0x70d90 ||
@@ -639,7 +660,8 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
             finish(s, "memory-probe-context", 2);
         }
         if (s->pending || v->mode != 0x1ffd || v->local[0xa4] != v->ext[48] ||
-            from < v->pool_base || from >= v->pool_end || (!unassigned && from != v->csr[59]) ||
+            from < v->pool_base || from >= v->pool_end ||
+            (!unassigned && !constraint && from != v->csr[59]) ||
             v->output.ip > from || from - v->output.ip > 256) {
             finish(s, "output-context", 2);
         }
@@ -656,9 +678,10 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         v->csr[59] = v->output.from;
         v->ext[59] = v->output.ip;
         v->ext[56] = s->pc;
-        put(s, &t, 48, 30);
+        put(s, &t, 48, constraint ? 15 : 30);
         t.pc = 0x11a8a0;
-        fprintf(stderr, "trap %08x %08x %08x 30\n", s->pc, v->output.ip, t.pc);
+        fprintf(stderr, "trap %08x %08x %08x %d\n", s->pc, v->output.ip, t.pc,
+                constraint ? 15 : 30);
         goto publish;
     }
     if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
@@ -753,6 +776,7 @@ publish:
                     finish(s, "vga-store", 2);
                 }
             } else if (s->sony && (s->addr[i] & 0x80000000U)) {
+                QEMU_LOCK_GUARD(&s->sony->guest_lock);
                 g_hash_table_insert(s->sony->guest_words, GUINT_TO_POINTER(s->addr[i]),
                                     GUINT_TO_POINTER(s->value[i]));
                 gpointer mask = GUINT_TO_POINTER(s->addr[i] + 1);

@@ -67,8 +67,64 @@ typedef struct {
     PCIHostState parent;
     MemoryRegion memory;
     AddressSpace as;
+    MemoryRegion dma;
+    AddressSpace dma_as;
     bool intx[PCI_NUM_PINS];
 } VaioHost;
+
+/* The PCI master sees committed x86 RAM. Never feed a PRD through the
+ * QEMU system address space, which contains the native VLIW code. */
+static MemTxResult vaio_dma_read(void *opaque, hwaddr addr, uint64_t *data,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    SonyTM5 *v = opaque;
+    gpointer word;
+    uint32_t key = 0x80000000U | addr;
+    QEMU_LOCK_GUARD(&v->guest_lock);
+
+    if (!v->guest_words || !g_hash_table_lookup_extended(v->guest_words,
+        GUINT_TO_POINTER(key), NULL, &word) ||
+        g_hash_table_contains(v->guest_words, GUINT_TO_POINTER(key + 1))) {
+        return MEMTX_ERROR;
+    }
+    *data = GPOINTER_TO_UINT(word);
+    fprintf(stderr, "dma-read %08x %08x\n", (uint32_t)addr, (uint32_t)*data);
+    return MEMTX_OK;
+}
+
+static MemTxResult vaio_dma_write(void *opaque, hwaddr addr, uint64_t data,
+                                  unsigned size, MemTxAttrs attrs)
+{
+    SonyTM5 *v = opaque;
+    uint32_t key = 0x80000000U | addr;
+    QEMU_LOCK_GUARD(&v->guest_lock);
+
+    if (!v->guest_words) {
+        return MEMTX_ERROR;
+    }
+    g_hash_table_insert(v->guest_words, GUINT_TO_POINTER(key), GUINT_TO_POINTER(data));
+    g_hash_table_remove(v->guest_words, GUINT_TO_POINTER(key + 1));
+    fprintf(stderr, "dma-write %08x %08x\n", (uint32_t)addr, (uint32_t)data);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps vaio_dma_ops = {
+    .read_with_attrs = vaio_dma_read,
+    .write_with_attrs = vaio_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static AddressSpace *vaio_dma_address_space(PCIBus *bus, void *opaque, int devfn)
+{
+    VaioHost *host = opaque;
+    return &host->dma_as;
+}
+
+static const PCIIOMMUOps vaio_dma_bus = {
+    .get_address_space = vaio_dma_address_space,
+};
 
 static int vaio_map_irq(PCIDevice *dev, int pin)
 {
@@ -122,6 +178,11 @@ static PCIBus *vaio_pci_init(SonyTM5 *v)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
     bus = PCI_HOST_BRIDGE(host)->bus;
     v->pci_mem = &((VaioHost *)host)->as;
+    VaioHost *h = (VaioHost *)host;
+    qemu_mutex_init(&v->guest_lock);
+    memory_region_init_io(&h->dma, OBJECT(host), &vaio_dma_ops, v, "vaio.x86-dma", 0xa0000);
+    address_space_init(&h->dma_as, &h->dma, "vaio.x86-dma");
+    pci_setup_iommu(bus, &vaio_dma_bus, h);
     pci_create_simple(bus, PCI_DEVFN(0x0c, 0), "VGA");
     ide = pci_create_simple(bus, PCI_DEVFN(0x10, 0), TYPE_PIIX3_IDE);
     pci_ide_create_devs(ide);

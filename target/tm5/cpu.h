@@ -84,6 +84,11 @@ typedef struct SonyTM5 {
         uint64_t initialized;
         bool link_valid, valid84, valid85;
     } output;
+    bool saved_wide_valid[2];
+    uint32_t pit_start;
+    uint16_t pit_latch;
+    uint8_t pit_latched;
+    QemuMutex guest_lock;
 } SonyTM5;
 
 typedef struct CPUArchState {
