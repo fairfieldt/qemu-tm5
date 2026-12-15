@@ -615,6 +615,32 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
          reg(s, 34) != 0x100000 || reg(s, 49) != 0x100010)) {
         finish(s, "dram-profile", 2);
     }
+    if (s->sony && s->pc == 0xa2760 && a == 0x45000000 && b == 0x4207a4ff && reg(s, 36)) {
+        SonyTM5 *v = s->sony;
+        uint32_t from = reg(s, 36);
+        if (s->pending || v->mode != 0x1ffd || v->local[0xa4] != v->ext[48] ||
+            from < v->pool_base || from >= v->pool_end || from != v->csr[59] ||
+            v->output.ip > from || from - v->output.ip > 256) {
+            finish(s, "output-context", 2);
+        }
+        memcpy(s->r, v->output.r, sizeof(s->r));
+        s->initialized = v->output.initialized;
+        s->flags = v->output.flags;
+        s->link = v->output.link;
+        s->link_valid = v->output.link_valid;
+        v->local[0x84] = v->output.local84;
+        v->local[0x85] = v->output.local85;
+        v->local_valid[0x84] = v->output.valid84;
+        v->local_valid[0x85] = v->output.valid85;
+        v->csr[0] = v->output.eflags;
+        v->csr[59] = v->output.from;
+        v->ext[59] = v->output.ip;
+        v->ext[56] = s->pc;
+        put(s, &t, 48, 30);
+        t.pc = 0x11a8a0;
+        fprintf(stderr, "trap %08x %08x %08x 30\n", s->pc, v->output.ip, t.pc);
+        goto publish;
+    }
     if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
         b == 0x8235dd00 && c == 0x4680248b && d == 0x03b00600 && reg(s, 29) == 1) {
         /* Roll back to the preceding commit. This exact interval writes
@@ -708,6 +734,21 @@ publish:
         }
         s->pending = 0;
         s->commits++;
+        if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end) {
+            SonyTM5 *v = s->sony;
+            v->output.ip = s->pc;
+            memcpy(v->output.r, s->r, sizeof(s->r));
+            v->output.initialized = s->initialized;
+            v->output.flags = s->flags;
+            v->output.link = s->link;
+            v->output.link_valid = s->link_valid;
+            v->output.local84 = v->local[0x84];
+            v->output.local85 = v->local[0x85];
+            v->output.valid84 = v->local_valid[0x84];
+            v->output.valid85 = v->local_valid[0x85];
+            v->output.eflags = v->csr[0];
+            v->output.from = v->csr[59];
+        }
         if (s->sony && s->pc == SONY_IRAM + 0x8b8) {
             SonyTM5 *v = s->sony;
             memcpy(v->lookup.r, s->r, sizeof(s->r));

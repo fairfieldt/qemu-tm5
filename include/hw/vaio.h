@@ -2,6 +2,8 @@
 #ifndef HW_VAIO_H
 #define HW_VAIO_H
 
+#include "hw/pci/pci_device.h"
+
 /* G E09A5..E0D87 probes the first page at these two offsets. */
 static const uint32_t vaio_geometry_alias[] = { 32U << 20, 128U << 20 };
 
@@ -32,10 +34,20 @@ static inline void vaio_pm_store(uint8_t *pm, uint8_t *eeprom, unsigned addr,
 
 /* PCI identification and resources from XP Pci.bin. The i386 machine
  * has a PIIX IDE function behind this profile. */
+static inline void vaio_isa_reset(uint8_t *cfg)
+{
+    stl_le_p(cfg, 0x153310b9);
+    stw_le_p(cfg + 6, 0x0200);
+    stl_le_p(cfg + 8, 0x06010000);
+    cfg[0x0e] = 0x80;
+    stl_le_p(cfg + 0x2c, 0x80ec104d);
+}
+
 static inline void vaio_ide_reset(uint8_t *cfg)
 {
     stl_le_p(cfg, 0x522910b9);
-    stw_le_p(cfg + 8, 0xa0c4);
+    stw_le_p(cfg + 6, 0x0280);
+    stl_le_p(cfg + 8, 0x0101a0c4);
     stl_le_p(cfg + 0x2c, 0x80ec104d);
     stl_le_p(cfg + 0x20, 0x1401);
     cfg[0x3d] = 1;
@@ -45,16 +57,28 @@ static inline void vaio_ide_reset(uint8_t *cfg)
     cfg[0x58] = 2;
 }
 
+/* C1MSX XP captured 1401h at BAR4. Preserve that assignment when the
+ * generic BIOS allocator clears it. Sizing probes remain functional.
+ * This models the observed resource, not general ALi BAR allocation. */
+static inline void vaio_ide_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
+{
+    if (addr == 0x20 && len == 4 && !(val & ~0xfu)) {
+        val = 0x1401;
+    }
+    pci_default_write_config(dev, addr, val, len);
+}
+
 static inline bool vaio_pmu_w1c(unsigned r)
 {
     return r == 0x42 || r == 0x43 || (r >= 0x48 && r <= 0x4b) ||
            r == 0x4d || (r >= 0x51 && r <= 0x53);
 }
 
-/* M7101 matching the early Phoenix path. The PCI framework initializes the
- * header separately on the i386 machine. */
+/* M7101 matching the early Phoenix path. */
 static inline void vaio_pmu_reset(uint8_t *cfg)
 {
+    stl_le_p(cfg, 0x710110b9);
+    stl_le_p(cfg + 8, 0);
     cfg[0x41] = 0x40;
     cfg[0xb5] = 0x0e;
     cfg[0x80] = cfg[0xd1] = 0;

@@ -9,6 +9,10 @@
 #include "hw/core/irq.h"
 #include "hw/dma/i8257.h"
 #include "hw/intc/i8259.h"
+#include "hw/ide/pci.h"
+#include "hw/ide/piix.h"
+#include "hw/pci/pci_host.h"
+#include "system/reset.h"
 #include "hw/vaio-ec.h"
 #include "hw/vaio.h"
 #include "hw/isa/isa.h"
@@ -26,6 +30,73 @@ static void vaio_intr(void *opaque, int line, int level)
 {
     SonyMachineState *ms = opaque;
     ms->intr = level != 0;
+}
+
+/* This is the external bus. The recovered CMS implements the integrated
+ * Transmeta functions internally. Native instruction memory, including
+ * the generated block pool, must stay outside the PCI address space. */
+typedef struct {
+    PCIHostState parent;
+    MemoryRegion memory;
+    bool intx[PCI_NUM_PINS];
+} VaioHost;
+
+static int vaio_map_irq(PCIDevice *dev, int pin)
+{
+    return pin;
+}
+
+static void vaio_intx(void *opaque, int pin, int level)
+{
+    VaioHost *host = opaque;
+    host->intx[pin] = level != 0;
+}
+
+static void vaio_host_realize(DeviceState *dev, Error **errp)
+{
+    VaioHost *host = (VaioHost *)dev;
+    memory_region_init(&host->memory, OBJECT(host), "vaio.pci", 1ULL << 32);
+    host->parent.bus = pci_register_root_bus(dev, "pci.0", vaio_intx, vaio_map_irq,
+                                            host, &host->memory, get_system_io(),
+                                            0, PCI_NUM_PINS, TYPE_PCI_BUS);
+}
+
+static void vaio_host_class_init(ObjectClass *oc, const void *data)
+{
+    DEVICE_CLASS(oc)->realize = vaio_host_realize;
+    DEVICE_CLASS(oc)->user_creatable = false;
+}
+
+static const TypeInfo vaio_pci_types[] = {
+    {
+        .name = "vaio-tm5-host",
+        .parent = TYPE_PCI_HOST_BRIDGE,
+        .instance_size = sizeof(VaioHost),
+        .class_init = vaio_host_class_init,
+    }
+};
+DEFINE_TYPES(vaio_pci_types)
+
+static void vaio_storage_reset(void *opaque)
+{
+    PCIDevice *ide = opaque;
+    vaio_ide_reset(ide->config);
+}
+
+static PCIBus *vaio_pci_init(void)
+{
+    DeviceState *host = qdev_new("vaio-tm5-host");
+    PCIBus *bus;
+    PCIDevice *ide;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+    bus = PCI_HOST_BRIDGE(host)->bus;
+    pci_create_simple(bus, PCI_DEVFN(0x0c, 0), "VGA");
+    ide = pci_create_simple(bus, PCI_DEVFN(0x10, 0), TYPE_PIIX3_IDE);
+    pci_ide_create_devs(ide);
+    ide->config_write = vaio_ide_write;
+    qemu_register_reset(vaio_storage_reset, ide);
+    return bus;
 }
 
 /* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
@@ -116,7 +187,6 @@ static void vaio_init(MachineState *ms)
     }
     s = cpu_env(cpu_create(ms->cpu_type));
     s->sony = g_new0(SonyTM5, 1);
-    vaio_ide_reset(s->sony->ide);
     s->sony->config_override = ((SonyMachineState *)ms)->supplied >= 4;
     memcpy(s->sony->config, native_config((SonyMachineState *)ms),
            sizeof(s->sony->config));
@@ -145,6 +215,7 @@ static void vaio_init(MachineState *ms)
     isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, ms, 0)));
     i8257_dma_init(OBJECT(ms), isa, false);
     vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
+    s->sony->pci = vaio_pci_init();
 }
 
 static void vaio_class_init(MachineClass *mc)
@@ -153,6 +224,7 @@ static void vaio_class_init(MachineClass *mc)
     mc->default_cpu_type = TYPE_TM5_CPU;
     mc->init = vaio_init;
     mc->max_cpus = 1;
+    mc->block_default_type = IF_IDE;
     mc->no_floppy = true;
     mc->no_cdrom = true;
     mc->no_parallel = true;

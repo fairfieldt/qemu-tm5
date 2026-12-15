@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Sony CMS integer, local instruction store and identity-mapped guest ROM. */
 #include "hw/vaio.h"
+#include "hw/pci/pci_host.h"
+#include "qemu/main-loop.h"
 static bool sony_condition(CPUTM5State *s, unsigned cc)
 {
     uint32_t f = s->sony->csr[0];
@@ -208,25 +210,48 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
     if (op == 0x068 && slot1 && t->divide) {
         return true;
     }
-    if ((op == 0x0d6 || op == 0x0d2) && (w & 255) == 1 && !slot1 &&
-        ((s->pc >= 0xee570 && s->pc <= 0xee5e8) || (s->pc >= 0xee6d0 && s->pc <= 0xee748))) {
-        if (literal >> 20 != 0x068 || (literal & 3) != 2 || *has_literal || !v->csr_valid[0]) {
+    /* N 98710 handles DIV r/m32 via a restoring loop unrolled for
+     * 8, 16 or 32 significant bits. The 068 partner produces remainder. */
+    if (s->pc == 0x98728 && w == 0x0380280b) {
+        if (reg(s, 2) >= reg(s, 40)) {
+            finish(s, "divide-range", 2);
+        }
+        return true;
+    }
+    if (s->pc == 0x98740 && w == 0x09590001) {
+        if (!v->csr_valid[0] || t->csr_write) {
+            finish(s, "divide-input", 2);
+        }
+        a = reg(s, x) & 255;
+        t->csr_write = true;
+        t->csr = 0;
+        t->csr_value = (v->csr[0] & ~1U) | (a >> 7);
+        put(s, t, d, (a << 1) & 255);
+        return true;
+    }
+    if ((op & ~7) == 0x0d0 && (op & 3) && (w & 255) == 1 && !slot1 &&
+        ((s->pc >= 0xee570 && s->pc <= 0xee5e8) || (s->pc >= 0xee6d0 && s->pc <= 0xee748) ||
+         (s->pc >= 0x98748 && s->pc <= 0x98950))) {
+        unsigned width = 8U << ((op & 3) - 1);
+        uint32_t mask = (1ULL << width) - 1;
+        if (literal >> 20 != 0x068 || (literal & 3) != (op & 3) ||
+            *has_literal || !v->csr_valid[0]) {
             finish(s, "divide-pair", 2);
         }
-        uint32_t divisor = reg(s, (literal >> 2) & 63) & 65535;
-        uint32_t rem = reg(s, (literal >> 8) & 63) & 65535;
+        uint32_t divisor = reg(s, (literal >> 2) & 63) & mask;
+        uint64_t rem = reg(s, (literal >> 8) & 63) & mask;
         if (rem >= divisor) {
             finish(s, "divide-range", 2);
         }
         rem = 2 * rem + (v->csr[0] & 1);
         put(s, t, (literal >> 14) & 63, rem >= divisor ? rem - divisor : rem);
-        a = reg(s, x) & 65535;
-        if (op == 0x0d6) {
+        a = reg(s, x) & mask;
+        if (op & 4) {
             t->csr_write = true;
             t->csr = 0;
-            t->csr_value = (v->csr[0] & ~1U) | (a >> 15);
+            t->csr_value = (v->csr[0] & ~1U) | (a >> (width - 1));
         }
-        put(s, t, d, ((a << 1) & 65535) | (rem >= divisor));
+        put(s, t, d, ((a << 1) & mask) | (rem >= divisor));
         t->divide = true;
         return true;
     }
@@ -1109,7 +1134,7 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         }
         put(s, t, d, a);
     } else if (((op == 0x104 || op == 0x10c || op == 0x134) && k == 1) ||
-               (generated && op == 0x10d && !(w & 255)) ||
+               (generated && (op == 0x105 || (op == 0x10d && !(w & 255)))) ||
                ((generated || (d == 36 && x == 28)) &&
                 (op == 0x0c5 || op == 0x0f5) && (w & 255) == 1) ||
                (op == 0x135 && (d == 62 || generated))) {
@@ -1121,7 +1146,7 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
             finish(s, "unmodeled-csr", 2);
         }
         a = reg(s, x) & 255;
-        b = unary ? 1 : (op == 0x135 || op == 0x10d) ? w & 255 : reg(s, y) & 255;
+        b = unary ? 1 : (op == 0x135 || op == 0x105 || op == 0x10d) ? w & 255 : reg(s, y) & 255;
         sum = sub ? a - b : a + b + ((op == 0x10c || op == 0x10d) && (v->csr[0] & 1));
         carry = unary ? v->csr[0] & 1 : sum > 255;
         sum &= 255;
@@ -1297,18 +1322,42 @@ done:
     return result;
 }
 
+static bool sony_pci_external(uint32_t p)
+{
+    unsigned devfn = (p >> 8) & 255;
+    return devfn != 0x38 && devfn != 0x88;
+}
+
+static uint32_t sony_pci_access(CPUTM5State *s, Delta *t, bool apply)
+{
+    unsigned mask = t->pci_enable;
+    unsigned shift = ctz32(mask);
+    unsigned len = ctpop32(mask);
+    uint32_t p = t->pci_address + shift;
+
+    if (len == 3 || (p & (len - 1)) || mask != (((1U << len) - 1) << shift)) {
+        finish(s, "pci-lanes", 2);
+    }
+    if (!apply) {
+        return 0;
+    }
+    BQL_LOCK_GUARD();
+    if (t->pci_write) {
+        pci_data_write(s->sony->pci, p, t->pci_value >> (8 * shift), len);
+    }
+    return (pci_data_read(s->sony->pci, p, len) & ((1ULL << (8 * len)) - 1)) << (8 * shift);
+}
+
 static uint8_t *sony_pci_byte(CPUTM5State *s, uint32_t p)
 {
     SonyTM5 *v = s->sony;
     unsigned r = p & 255;
     switch (p & ~255U) {
     case 0x80003800U:
-        return v->isa_valid[r] ? &v->isa[r] : NULL;
-    case 0x80008000U:
-        return r == 4 || r == 0x50 ? &v->ide[r] : NULL;
+        return r < 0x10 || v->isa_valid[r] ? &v->isa[r] : NULL;
     case 0x80008800U:
         /* M7101 setup table after POST 0F. */
-        if (v->pmu_valid[r] || (r >= 0x40 && r <= 0x4f) ||
+        if (r < 0x10 || v->pmu_valid[r] || (r >= 0x40 && r <= 0x4f) ||
             (r >= 0x51 && r <= 0x54) || r == 0x63 || r == 0x66 || r == 0x67 ||
             (r >= 0x6b && r <= 0x73) || (r >= 0x75 && r <= 0x79) ||
             r == 0x7b || r == 0x7f || r == 0x81 || r == 0x84 || r == 0xb1 ||
@@ -1374,7 +1423,7 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             return true;
         }
         if ((op == 0x100 || op == 0x108 || op == 0x140) && k &&
-            (!x || (w == 0x1402014e && d == 8))) {
+            (!x || (op == 0x140 && x == 1 && y == 19))) {
             value = sony_read(s, t, reg(s, y), 1U << (k - 1));
             put(s, t, d, k == 3 || d == 62 ? value :
                 value | (reg(s, d) & ~(k == 1 ? 255U : 65535U)));
@@ -1617,9 +1666,9 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         }
         return true;
     }
-    if ((op == 0xd4 || op == 0xdc) && !x && d == 26 && k == 3) {
+    if ((op == 0xd4 || op == 0xdc) && !x && d == 26 && (k == 2 || k == 3)) {
         a = reg(s, y) - ((op & 8) ? 4 : 0);
-        if (a != 0xcf8 && a != 0xcfc) {
+        if (!(k == 3 && a == 0xcf8) && (a < 0xcfc || a > 0xd00 - (1U << (k - 1)))) {
             finish(s, "unmodeled-port", 2);
         }
         return true;
@@ -1863,7 +1912,8 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         put(s, t, d, (a & ~4095U) | 0x19);
         return true;
     }
-    if ((w == 0x0089f0b9 || w == 0x008bb0b9) && s->pc >= 0xff000 && s->pc <= 0x106000) {
+    if (((w == 0x0089f0b9 || w == 0x008bb0b9) && s->pc >= 0xff000 && s->pc <= 0x106000) ||
+        (w == 0x0089f089 && s->pc == 0xbbf18)) {
         a = reg(s, y);
         sony_read(s, t, a, 1);
         t->fetch = false;
@@ -1956,22 +2006,35 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             (control & ~15U) != (t->pci_write ? 0xb0 : 0xa0)) {
             finish(s, "pci-command", 2);
         }
-        if (!v->cfg_valid[11] || (selector & 3) || !(selector >> 11) ||
-            ((selector >> 11) & ((selector >> 11) - 1))) {
+        /* N A4850/A4A78 map slots 0..20 onto IDSEL bits 11..31,
+         * slot 21 onto bit 11, and slots 22..31 onto no line. The
+         * integrated functions at 00:00.x are handled by CMS itself. */
+        uint32_t cf8 = ldl_le_p(s->data + 0x2220a0);
+        unsigned slot = (cf8 >> 11) & 31;
+        unsigned idsel = slot == 21 ? 11 : 11 + slot;
+        uint32_t expected = (idsel < 32 ? 1U << idsel : 0) | (cf8 & 0x7fc);
+        if (!v->cfg_valid[11] || selector != expected ||
+            (cf8 & 0xffff0003U) != 0x80000000U) {
             finish(s, "pci-select", 2);
         }
-        t->pci_address = 0x80000000U | (__builtin_ctz(selector >> 11) << 11) |
-                         (selector & 0x7fc);
+        t->pci_address = cf8;
         t->pci_value = t->pci_write ? reg(s, x) : 0;
-        for (i = 0; i < 4; i++) {
-            if (t->pci_enable & (1u << i)) {
-                uint32_t p = t->pci_address + i;
-                const uint8_t *cfg = sony_pci_byte(s, p);
-                if (!cfg) {
-                    finish(s, "pci-config", 2);
-                }
-                if (!t->pci_write) {
-                    t->pci_value |= (uint32_t)*cfg << (8 * i);
+        if (sony_pci_external(t->pci_address)) {
+            uint32_t data = sony_pci_access(s, t, !t->pci_write);
+            if (!t->pci_write) {
+                t->pci_value = data;
+            }
+        } else {
+            for (i = 0; i < 4; i++) {
+                if (t->pci_enable & (1u << i)) {
+                    uint32_t p = t->pci_address + i;
+                    const uint8_t *cfg = sony_pci_byte(s, p);
+                    if (!cfg) {
+                        finish(s, "pci-config", 2);
+                    }
+                    if (!t->pci_write) {
+                        t->pci_value |= (uint32_t)*cfg << (8 * i);
+                    }
                 }
             }
         }
@@ -2098,7 +2161,9 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         t->high = merged >> 32;
         return true;
     }
-    if ((op == 0x40 || op == 0x50 || op == 0x58) && (x == 32 || x == 48 || x == 49) && k) {
+    if ((op == 0x40 || op == 0x50 || op == 0x58) && k &&
+        (x == 32 || x == 48 || x == 49 ||
+         (x == 56 && op == 0x40 && k == 2 && (s->pc == 0x103b70 || s->pc == 0x103c90)))) {
         a = reg(s, y);
         n = 1U << (k - 1);
         if (op == 0x58) {
@@ -2346,15 +2411,19 @@ static void sony_publish(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b,
         fprintf(stderr, "native %08x %08x\n", s->pc, t->pc);
     }
     if (t->pci_write) {
+        bool external = sony_pci_external(t->pci_address);
+        uint32_t data = external ? sony_pci_access(s, t, true) : 0;
         for (unsigned i = 0; i < 4; i++) {
             if (t->pci_enable & (1u << i)) {
                 uint32_t p = t->pci_address + i;
                 uint8_t *cfg = sony_pci_byte(s, p);
                 uint8_t byte = t->pci_value >> (8 * i);
-                *cfg = (p & ~255U) == 0x80008800U && vaio_pmu_w1c(p & 255) ?
-                    *cfg & ~byte : byte;
+                if (!external && ((p & 255) >= 0x10 || (p & 255) == 4)) {
+                    *cfg = (p & ~255U) == 0x80008800U && vaio_pmu_w1c(p & 255) ?
+                        *cfg & ~byte : byte;
+                }
                 fprintf(stderr, "pci-write %08x %08x %02x\n",
-                        s->pc, p, *cfg);
+                        s->pc, p, external ? (data >> (8 * i)) & 255 : *cfg);
             }
         }
     } else if (t->pci_enable) {
@@ -2714,6 +2783,7 @@ static void sony_bootstrap(CPUTM5State *s)
     v->special[12] = 0x2a00 & 0xfffff5ffU;
     v->special[54] = 6;
     v->cfg[0x15] = 0x480;
+    vaio_isa_reset(v->isa);
     vaio_pmu_reset(v->pmu);
     memcpy(v->cmos + 0x10, vaio_cmos, sizeof(vaio_cmos));
     /* Fixed guest RTC sample from the i386 comparison run. No ticking. */

@@ -130,26 +130,12 @@ static void vaio_reset(void *opaque)
     host->config[0x4f] = 4;
     pci_set_word(host->config + 0x2c, 0x104d);
     pci_set_word(host->config + 0x2e, 0x80ec);
-    pci_set_word(isa->config, 0x10b9);
-    pci_set_word(isa->config + 2, 0x1533);
-    pci_set_word(isa->config + 0x2c, 0x104d);
-    pci_set_word(isa->config + 0x2e, 0x80ec);
+    vaio_isa_reset(isa->config);
     vaio_ide_reset(ide->config);
     vaio_pmu_reset(pmu->config);
     for (unsigned i = 0; i < sizeof(vaio_cmos); i++) {
         mc146818rtc_set_cmos_data(rtc, 0x10 + i, vaio_cmos[i]);
     }
-}
-
-/* C1MSX XP captured 1401h at BAR4. Preserve that assignment when the
- * generic BIOS allocator clears it. Sizing probes remain functional.
- * This models the observed resource, not general ALi BAR allocation. */
-static void vaio_ide_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
-{
-    if (addr == 0x20 && len == 4 && !(val & ~0xfu)) {
-        val = 0x1401;
-    }
-    pci_default_write_config(dev, addr, val, len);
 }
 
 static void vaio_mem_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
