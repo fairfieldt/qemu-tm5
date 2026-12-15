@@ -69,10 +69,10 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
             printf("%02x", s->data[0x25641c + i]);
         }
         for (i = 0; i < 52; i++) {
-            printf("%02x", s->data[0x300000 + i]);
+            printf("%02x", s->data[0x303000 + i]);
         }
         for (i = 0; i < 16; i++) {
-            printf("%02x", s->data[0x300ff0 + i]);
+            printf("%02x", s->data[0x303ff0 + i]);
         }
         printf("\",\"ir\":\"");
         for (i = 0; i < 6 * 76; i++) {
@@ -339,7 +339,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
 
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
-         type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec || type == 0xee)) {
+         type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec ||
+         type == 0xee || type == 0xfc || type == 0xfe)) {
         if (s->sony->installed <= (target >> 3)) {
             finish(s, "uninstalled-code", 2);
         }
