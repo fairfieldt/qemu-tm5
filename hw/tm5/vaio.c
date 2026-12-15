@@ -38,6 +38,7 @@ static void vaio_intr(void *opaque, int line, int level)
 typedef struct {
     PCIHostState parent;
     MemoryRegion memory;
+    AddressSpace as;
     bool intx[PCI_NUM_PINS];
 } VaioHost;
 
@@ -56,6 +57,7 @@ static void vaio_host_realize(DeviceState *dev, Error **errp)
 {
     VaioHost *host = (VaioHost *)dev;
     memory_region_init(&host->memory, OBJECT(host), "vaio.pci", 1ULL << 32);
+    address_space_init(&host->as, &host->memory, "vaio.pci");
     host->parent.bus = pci_register_root_bus(dev, "pci.0", vaio_intx, vaio_map_irq,
                                             host, &host->memory, get_system_io(),
                                             0, PCI_NUM_PINS, TYPE_PCI_BUS);
@@ -83,7 +85,7 @@ static void vaio_storage_reset(void *opaque)
     vaio_ide_reset(ide->config);
 }
 
-static PCIBus *vaio_pci_init(void)
+static PCIBus *vaio_pci_init(SonyTM5 *v)
 {
     DeviceState *host = qdev_new("vaio-tm5-host");
     PCIBus *bus;
@@ -91,6 +93,7 @@ static PCIBus *vaio_pci_init(void)
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
     bus = PCI_HOST_BRIDGE(host)->bus;
+    v->pci_mem = &((VaioHost *)host)->as;
     pci_create_simple(bus, PCI_DEVFN(0x0c, 0), "VGA");
     ide = pci_create_simple(bus, PCI_DEVFN(0x10, 0), TYPE_PIIX3_IDE);
     pci_ide_create_devs(ide);
@@ -196,7 +199,7 @@ static void vaio_init(MachineState *ms)
     s->sony->pool_base = SONY_POOL_BASE;
     s->sony->pool_end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = 180000000;
+    s->budget = 240000000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 16 << 20;
@@ -215,7 +218,7 @@ static void vaio_init(MachineState *ms)
     isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, ms, 0)));
     i8257_dma_init(OBJECT(ms), isa, false);
     vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
-    s->sony->pci = vaio_pci_init();
+    s->sony->pci = vaio_pci_init(s->sony);
 }
 
 static void vaio_class_init(MachineClass *mc)

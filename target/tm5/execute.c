@@ -514,6 +514,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
                ((w & 0xfd800000) == 0xe9000000 ||
                 (w & 0xfd800000) == 0xed000000 ||
+                (w & 0xfd800000) == 0xf9000000 ||
                 (w & 0xfd800000) == 0xf1000000 ||
                 (w & 0xfd800000) == 0xe5000000)) {
         if (sony_condition(s, cc)) {
@@ -580,6 +581,7 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     bool literal = (form == 0 && !(b >> 31)) ||
                    (form == 2 && (((b >> 20) & 0x183) == 0x183 ||
                                   ((b >> 20) & 0x1ff) == 0x182 ||
+                                  ((b >> 20) & 0x1ff) == 0x186 ||
                                   ((b >> 20) & 0x1ff) == 0x19e ||
                                   ((b >> 20) & 0x1ff) == 0x1a2 ||
                                   ((b >> 20) & 0x1ff) == 0x1a6 ||

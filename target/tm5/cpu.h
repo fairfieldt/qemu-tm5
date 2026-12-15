@@ -71,6 +71,7 @@ typedef struct SonyTM5 {
     bool seeded;
     GChecksum *path;
     PCIBus *pci;
+    AddressSpace *pci_mem;
     uint16_t fp_control;
     uint32_t fp_status;
     struct {
