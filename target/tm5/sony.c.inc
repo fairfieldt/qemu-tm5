@@ -124,7 +124,8 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         put(s, t, d, v->mode);
         return true;
     }
-    if (slot1 && (w == 0x46b03400 || w == 0x46b03b00 || w == 0x46b03b10)) {
+    if (slot1 && (w == 0x46b03400 || w == 0x46b03b00 ||
+                  w == 0x46b03b08 || w == 0x46b03b10)) {
         t->csr_write = true;
         t->csr = x;
         t->csr_value = w & 255;
@@ -136,9 +137,23 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         t->csr_value = w & 255;
         return true;
     }
-    if (w == 0x4b0a0003) {
-        /* No translations have been installed in this profile. */
-        put(s, t, d, 0);
+    if (slot1 && op == 0x4e0 && x == 62 && (w & 255) == 3 && v->seeded) {
+        put(s, t, d, s->steps - v->clock_origin);
+        return true;
+    }
+    if (slot1 && !x && ((op == 0x4b0 && (w & 255) == 3) ||
+                        (op == 0x4b8 && !d && k == 3))) {
+        if (!v->tags || !v->csr_valid[35]) {
+            finish(s, "translation-tag", 2);
+        }
+        if (op == 0x4b0) {
+            put(s, t, d, GPOINTER_TO_UINT(g_hash_table_lookup(
+                    v->tags, GUINT_TO_POINTER(v->csr[35]))));
+        } else {
+            t->tag_address = v->csr[35];
+            t->tag_value = reg(s, y);
+            t->tag_write = true;
+        }
         return true;
     }
     if (slot1 && (w == 0x4eb03100 || w == 0x4eb03102 || w == 0x4eb03103)) {
@@ -182,11 +197,18 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         return true;
     }
     if (slot1 && (w == 0x72800003 || w == 0x45800000 || w == 0x45000000 ||
+                  w == 0x44800000 || w == 0x70000003 ||
                   w == 0x70b00001 || w == 0x57b0220c)) {
         if (w == 0x45000000 || w == 0x45800000) {
             t->csr_write = true;
             t->csr = 128 + 55;
             t->csr_value = (v->mode & ~0x1000U) | ((w >> 11) & 0x1000);
+        }
+        return true;
+    }
+    if ((op == 0x033 || op == 0x03b) && d == 31 && !(w & 128)) {
+        if (reg(s, x) < (w & 255) + (op == 0x03b)) {
+            finish(s, "guest-limit", 2);
         }
         return true;
     }
@@ -208,9 +230,9 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         }
         return true;
     }
-    if (d == 31 && (((k == 3 || k == 1) && (op == 0x020 || op == 0x028)) || op == 0x021)) {
+    if (d == 31 && ((k && (op == 0x020 || op == 0x028)) || op == 0x021)) {
         test = op == 0x021 ? (reg(s, x) & 255) == (w & 255) :
-               !((reg(s, x) ^ reg(s, y)) & (k == 1 ? 255 : UINT32_MAX));
+               !((reg(s, x) ^ reg(s, y)) & (k == 1 ? 255 : k == 2 ? 65535 : UINT32_MAX));
         if (test == (op == 0x028)) {
             finish(s, "guest-check", 2);
         }
@@ -327,8 +349,11 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         put(s, t, d, reg(s, x) + reg(s, y) + 32 + 4 * k);
     } else if (op == 0x098 && k == 3) {
         put(s, t, d, reg(s, x) >> (reg(s, y) & 31));
-    } else if (op == 0x07b && ((w & 255) == 7 || (w & 255) == 11 || (w & 255) == 15)) {
+    } else if (op == 0x07b && ((w & 255) == 7 || (w & 255) == 11 ||
+                                (w & 255) == 15 || (w & 255) == 19)) {
         put(s, t, d, reg(s, x) & 31);
+    } else if (op == 0x0a0 && k == 3) {
+        put(s, t, d, rol32(reg(s, x), reg(s, y) & 31));
     } else if (op == 0x162 && d == 62) {
         compare(s, t, reg(s, x) & (int8_t)w & 65535, 0);
     } else if (op == 0x171 && d == 62) {
@@ -374,6 +399,8 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         put(s, t, d, (int16_t)reg(s, x));
     } else if (op == 0x140 && k == 3) {
         put(s, t, d, (reg(s, x) + reg(s, y)) & 65535);
+    } else if (op == 0x113) {
+        put(s, t, d, reg(s, x) & ~(int8_t)w);
     } else if (op == 0x133) {
         put(s, t, d, reg(s, x) - (int8_t)w);
     } else if ((op == 0x1eb || op == 0x1fb) && slot1) {
@@ -447,15 +474,16 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
                        (sum & 128) | (!__builtin_parity(sum) << 2) |
                        ((sum ^ a ^ b) & 16) | (overflow << 11);
         put(s, t, d, sum);
-    } else if ((op == 0x124 || op == 0x11c || op == 0x13c || op == 0x094) && k) {
-        unsigned bits = 8U << (k - 1);
+    } else if (((op == 0x124 || op == 0x11c || op == 0x13c || op == 0x094) && k)
+               || op == 0x13d) {
+        unsigned bits = op == 0x13d ? 8 : 8U << (k - 1);
         uint32_t mask = (1ULL << bits) - 1;
         uint32_t carry = 0;
         if (!v->csr_valid[0] || t->csr_write) {
             finish(s, "unmodeled-csr", 2);
         }
         a = reg(s, x) & mask;
-        b = reg(s, y) & mask;
+        b = op == 0x13d ? w & 255 : reg(s, y) & mask;
         if (op == 0x094) {
             if (b == 0 || b > 31) {
                 finish(s, "shift-count", 2);
@@ -511,6 +539,22 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
     uint32_t a, n, off, value;
     int i;
 
+    if (op == 0x024 && d == 12 && !x && k == 3) {
+        a = reg(s, y);
+        if (s->pending) {
+            finish(s, "sync-pending", 2);
+        }
+        if (a < 0x300000 || a >= 0x304000 || (a & 31)) {
+            finish(s, "code-line", 2);
+        }
+        /* This fixture supports first publication, never stale cached TBs. */
+        if (v->published[(a - 0x300000) / 32] &&
+            memcmp(v->code + a, s->data + a, 32)) {
+            finish(s, "code-rewrite", 2);
+        }
+        t->publish = a;
+        return true;
+    }
     if (w == 0x02c00003) {
         if (s->pending) {
             finish(s, "sync-pending", 2);
@@ -624,6 +668,12 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         t->high = v->wide[x] >> 32;
         return true;
     }
+    if (w == 0x00827029 && s->pc == 0xce5c0) {
+        sony_read(s, t, reg(s, y), 1);
+        t->fetch = false;
+        put(s, t, d, 0);
+        return true;
+    }
     if (w == 0x0c0030e9) {
         sony_read(s, t, reg(s, y), 1);
         t->fetch = false;
@@ -709,7 +759,7 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             !((a >= SONY_CMS && a + (1u << (k - 1)) <= SONY_CMS + SONY_LENGTH) ||
               a == 0x222958 || a == 0x222208 || a == 0x222200 || a == 0x222910 ||
               a == 0x2220c8 || a == 0x2220cc ||
-              a < 0x80 || a == 0x222a58 || a == 0x221d3c ||
+              a < 0x80 || a == 0xffc || a == 0x222a58 || a == 0x221d3c ||
               a == 0x221c2c || a == 0x222250 || a == 0x222a80 || a == 0x2229d8 ||
               (a >= 0x2100f0 && a < 0x210110) ||
               (a >= 0x2101c0 && a < 0x2199c0) ||
@@ -724,11 +774,17 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
               (a >= 0x222104 && a < 0x222144) ||
               (a >= 0x243de0 && a < 0x24be90) ||
               (a >= 0x80000 && a < 0x80800) ||
-              (a >= 0x4000 && a < 0x8000) || (a >= 0x10000 && a < 0x20000) ||
+              (a >= 0x4000 && a < 0x20000) ||
               a == 0x2229f8 || a == 0x222a28 || a == 0x20a65c ||
               (a >= 0x222a98 && a < 0x242a98) ||
               (a >= 0x24c210 && a < 0x24e210) ||
+              (a >= 0x2229c8 && a < 0x2229cc) ||
+              (a >= 0x24bebc && a < 0x24bee8) ||
+              (a >= 0x222a48 && a < 0x222a4c) ||
+              (a >= 0x222938 && a < 0x22293c) ||
               (a >= 0x24e240 && a < 0x256240) ||
+              off == 0x25626c || (a >= 0x260000 && a < 0x283000) ||
+              (a >= 0x284000 && a < 0x2a0000) ||
               (a >= 0x25630c && a < 0x257224) || a == 0x257ba8 || a >= 0x300000)) {
             finish(s, "unmapped", 2);
         }
@@ -772,9 +828,26 @@ static void sony_publish(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b,
     stl_le_p(event + 16, c);
     stl_le_p(event + 20, d);
     g_checksum_update(v->path, event, 8 + len);
+    if (t->tag_write) {
+        g_hash_table_insert(v->tags, GUINT_TO_POINTER(t->tag_address),
+                            GUINT_TO_POINTER(t->tag_value));
+    }
+    if (t->from) {
+        v->csr[59] = s->pc;
+        v->csr_valid[59] = true;
+    }
+    if (t->publish) {
+        fprintf(stderr, "publish %08x %08x\n", s->pc, t->publish);
+        memcpy(v->code + t->publish, s->data + t->publish, 32);
+        v->published[(t->publish - 0x300000) / 32] = true;
+    }
     if (t->fetch) {
+        /* Guest instruction bytes in physical-address order. */
         fprintf(stderr, "fetch %08x %08x %u %08x\n", s->pc, t->guest,
                 t->width, t->fetched);
+    }
+    if (s->pc >= 0x300000 && s->pc < 0x304000) {
+        fprintf(stderr, "native %08x %08x\n", s->pc, t->pc);
     }
     if (t->out8) {
         v->rtc_index = t->rtc & 127;
@@ -910,6 +983,8 @@ static void sony_bootstrap(CPUTM5State *s)
         finish(s, "optimizer-copy", 2);
     }
     v->seeded = true;
+    v->tags = g_hash_table_new(g_direct_hash, g_direct_equal);
+    v->clock_origin = s->steps;
     s->initialized = (1ULL << 8) | (1ULL << 11) | (1ULL << 13) | (1ULL << 23);
     s->r[23] = 0;
     s->initialized |= 0xfffe | (1U << 17) | (1U << 22);
@@ -936,6 +1011,9 @@ static void sony_bootstrap(CPUTM5State *s)
     v->local_valid[0x26] = v->local_valid[0x28] = v->local_valid[0x3a] = true;
     v->local_valid[0x99] = true;
     v->scratch_valid[0x39] = v->scratch_valid[0x49] = true;
+    v->scratch_valid[0x6f] = true;
+    v->scratch_valid[0x70] = true;
+    v->scratch_valid[0x4c] = true;
     v->scratch_valid[0x24] = true;
     v->scratch_valid[0x31] = true;
     v->scratch[0x31] = 0xb52b0 >> 3;
@@ -951,5 +1029,13 @@ static void sony_bootstrap(CPUTM5State *s)
     }
     memcpy(s->data + 0x80000, s->rom + 0x7be00, 0x800);
     stl_le_p(s->data + 0x24be24, 0x80000);
+    stl_le_p(s->data + 0x25633c, 0x8000);
+    v->local_valid[0x5f] = true;
+    v->local[0x5f] = 0x27c000;
+    s->data[0x27c0f3] = 8;
+    v->local_valid[0x60] = v->local_valid[0x62] = true;
+    v->local[0x60] = 112 << 20;
+    v->local[0x62] = 0x284000;
+    stl_le_p(s->data + 0x25626c, 0x260000);
     stl_le_p(s->data + 0x2220c8, 0xffffffff);
 }

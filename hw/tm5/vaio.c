@@ -36,7 +36,7 @@ static void vaio_init(MachineState *ms)
     s->sony = g_new0(SonyTM5, 1);
     s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
     s->start = SONY_CMS;
-    s->end = SONY_IRAM + 0x2000;
+    s->end = 0x304000;
     s->pc = 0x11add0;
     s->budget = 500000;
     s->stop = UINT32_MAX;
@@ -61,7 +61,7 @@ static void vaio_init(MachineState *ms)
         exit(EXIT_FAILURE);
     }
     code = g_new0(MemoryRegion, 1);
-    memory_region_init_ram(code, NULL, "vaio.native", TM5_LIMIT, &error_fatal);
+    memory_region_init_ram(code, NULL, "vaio.native", s->end, &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0, code);
     s->sony->code = memory_region_get_ram_ptr(code);
     memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);

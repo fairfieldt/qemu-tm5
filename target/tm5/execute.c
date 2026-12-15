@@ -19,7 +19,11 @@ typedef struct Delta {
     uint64_t writes;
     bool store, store64;
     uint32_t high;
+    uint32_t publish;
+    uint32_t tag_address, tag_value;
+    bool tag_write;
     bool link_valid;
+    bool from;
     uint32_t link;
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
@@ -77,6 +81,18 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         printf("\",\"ir\":\"");
         for (i = 0; i < 6 * 76; i++) {
             printf("%02x", s->data[0x2101c0 + i]);
+        }
+        printf("\",\"compiled\":\"");
+        for (i = 0; i < 32; i++) {
+            printf("%02x", v->code[0x302000 + i]);
+        }
+        printf("\",\"page\":\"");
+        for (i = 0; i < 4; i++) {
+            printf("%02x", s->data[0x2603cc + i]);
+        }
+        printf("\",\"cache\":\"");
+        for (i = 0; i < 32; i++) {
+            printf("%02x", s->data[0x161a0 + i]);
         }
         printf("\"");
         printf(",\"path\":\"%s\",\"pairs\":%u,\"seeded\":%s,"
@@ -337,6 +353,13 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
 
     unsigned type = w >> 24;
 
+    if (s->sony && ((w >> 23) == 0x102 || (w >> 23) == 0x106 || w == 0x01000000)) {
+        if (t->csr_write && t->csr == 59) {
+            finish(s, "from-collision", 2);
+        }
+        t->from = true;
+    }
+
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
          type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec ||
@@ -391,7 +414,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
         t->pc = read_link(s);
         return;
-    } else if (w == 0 || w == 0x02000000) {
+    } else if (w == 0 || w == 0x02000000 || (s->sony && w == 0x01000000)) {
         target = read_link(s);
         if (target & 7) {
             finish(s, "pc-alignment", 2);
@@ -428,7 +451,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = target;
         }
         return;
-    } else if ((w >> 23) != 0x100 && (w >> 23) != 0x104) {
+    } else if ((w >> 23) != 0x100 && (w >> 23) != 0x104 &&
+               !(s->sony && ((w >> 23) == 0x102 || (w >> 23) == 0x106))) {
         finish(s, "unknown-branch", 2);
     }
     if (w & 0x02000000) {
@@ -450,6 +474,12 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     if (s->pc < s->start || t.pc > s->end) {
         finish(s, "unmapped", 2);
     }
+    if (s->sony && t.pc > SONY_IRAM + 0x2000 &&
+        (s->pc < 0x300000 ||
+         !s->sony->published[(s->pc - 0x300000) / 32] ||
+         !s->sony->published[(t.pc - 1 - 0x300000) / 32])) {
+        finish(s, "uninstalled-code", 2);
+    }
     if (form != 1) {
         alu(s, &t, b & 0x1fffffff, false, &literal, a);
     }
@@ -461,6 +491,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     }
     if (form == 0 || form == 1) {
         lsu(s, &t, form ? b & 0x1fffffff : d & 0x7fffffff);
+        if (t.publish && !commit) {
+            finish(s, "sync-pending", 2);
+        }
     }
     if (form == 3 || (form == 0 && (b >> 31))) {
         branch(s, &t, a);
