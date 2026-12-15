@@ -20,7 +20,8 @@ typedef struct SonyTM5 {
     bool published[0x4000 / 32];
     uint32_t clock_origin;
     GHashTable *tags;
-    uint8_t pmu[256];
+    uint8_t pmu[256], isa[256];
+    bool pmu_valid[256], isa_valid[256];
     uint32_t dispatch;
     bool dispatch_valid;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;

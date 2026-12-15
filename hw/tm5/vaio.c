@@ -41,7 +41,7 @@ static void vaio_init(MachineState *ms)
     s->budget = 500000;
     s->stop = UINT32_MAX;
     s->data_base = 0;
-    s->data_len = 0x304000;
+    s->data_len = 0x34c208;
     s->data = g_malloc0(s->data_len);
     s->rom_len = length;
     s->rom = g_steal_pointer(&image);

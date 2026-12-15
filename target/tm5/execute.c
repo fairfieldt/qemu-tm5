@@ -95,6 +95,10 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         for (i = 0; i < 40; i++) {
             printf("%02x", v->code[0x302020 + i]);
         }
+        printf("\",\"compiled3\":\"");
+        for (i = 0; i < 208; i++) {
+            printf("%02x", v->code[0x302048 + i]);
+        }
         printf("\",\"page\":\"");
         for (i = 0; i < 4; i++) {
             printf("%02x", s->data[0x2603cc + i]);
@@ -398,8 +402,9 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = target;
         }
         return;
-    } else if (s->sony && (w == 0x66000000 || w == 0x68000000 ||
-                           w == 0x6a000000 || w == 0x6e000000)) {
+    } else if (s->sony && !(w & 0x1ffffff) &&
+               ((w >= 0x64000000 && w <= 0x6e000000) ||
+                (w >= 0x78000000 && w <= 0x7e000000))) {
         if (sony_condition(s, cc)) {
             t->pc = read_link(s);
         }
@@ -434,6 +439,16 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         if (target & 7) {
             finish(s, "pc-alignment", 2);
         }
+    } else if (s->sony && s->pc >= 0x300000 && s->pc < 0x304000 &&
+               (w & 0xff800000) == 0xa9000000) {
+        if (!(s->flags & VALID)) {
+            finish(s, "uninitialized-flags", 2);
+        }
+        t->from = true;
+        if (s->flags & Z) {
+            t->pc = target;
+        }
+        return;
     } else if (((w >> 29) == 5 || (w >> 23) == 0x1d8) &&
                !(w & 0x01800000)) {
         if (!(s->flags & VALID)) {
@@ -481,7 +496,11 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     int form = (b >> 29) & 3;
     bool commit = (form == 0 ? d : b) >> 31;
     bool literal = (form == 0 && !(b >> 31)) ||
-                   (form == 2 && ((b >> 20) & 0x183) == 0x183);
+                   (form == 2 && (((b >> 20) & 0x183) == 0x183 ||
+                                  ((b >> 20) & 0x1ff) == 0x182 ||
+                                  ((b >> 20) & 0x1ff) == 0x1b6 ||
+                                  ((b >> 20) & 0x1ff) == 0x1ba ||
+                                  ((b >> 20) & 0x1ff) == 0x1e2));
     bool second = form != 3 && !(form == 2 && literal);
     Delta t = { .pc = s->pc + (form == 0 ? 16 : 8),
                 .mem_k = form <= 1 ? ((form ? b : d) & 3) : 0 };
@@ -502,7 +521,8 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     if (second) {
         alu(s, &t, form ? a : c, true, &literal, 0);
     }
-    if (literal && a != NOP && (!s->sony || a)) {
+    if (literal && a != NOP && (!s->sony || a) &&
+        !(s->sony && s->pc >= 0x300000 && s->pc < 0x304000 && a == 0xdeadbabe)) {
         finish(s, "unconsumed-literal", 2);
     }
     if (form == 0 || form == 1) {
