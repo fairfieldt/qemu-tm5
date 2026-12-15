@@ -18,10 +18,10 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 typedef struct SonyTM5 {
     uint8_t *code;
     uint32_t csr[64], local[256], irlo, irhi, control, installed;
-    uint32_t dynamic, mode, cfg[256], access[2];
+    uint32_t dynamic, mode, cfg[256], access[2], s49;
     bool cfg_valid[256];
     uint32_t scratch[256];
-    uint32_t wide[64];
+    uint64_t wide[64];
     bool wide_valid[64];
     bool scratch_valid[256];
     uint64_t invalidate[2];

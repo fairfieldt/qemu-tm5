@@ -17,12 +17,14 @@
 typedef struct Delta {
     uint32_t r[64], flags, pc, addr, value;
     uint64_t writes;
-    bool store, clear64;
+    bool store, store64;
+    uint32_t high;
     bool link_valid;
     uint32_t link;
     unsigned csr, local;
     bool csr_write, local_write, fetch, divide;
-    uint32_t csr_value, local_value, guest, width, fetched;
+    uint32_t csr_value, guest, width, fetched;
+    uint64_t local_value;
     bool out8, in8;
     uint8_t rtc;
 } Delta;
@@ -337,7 +339,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
 
     if (s->sony && (w & 0x800000) &&
         (type == 0x80 || type == 0x82 || type == 0xa4 || type == 0xa8 ||
-         type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec)) {
+         type == 0xaa || type == 0xe8 || type == 0xea || type == 0xec || type == 0xee)) {
         if (s->sony->installed <= (target >> 3)) {
             finish(s, "uninstalled-code", 2);
         }
@@ -363,16 +365,18 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             t->pc = target;
         }
         return;
-    } else if (s->sony && (w == 0x66000000 || w == 0x68000000 || w == 0x6a000000)) {
+    } else if (s->sony && (w == 0x66000000 || w == 0x68000000 ||
+                           w == 0x6a000000 || w == 0x6e000000)) {
         if (sony_condition(s, cc)) {
             t->pc = read_link(s);
         }
         return;
-    } else if (s->sony && w == 0x3c000000) {
+    } else if (s->sony && (w == 0x3c000000 || w == 0x3a000000)) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
-        if ((s->flags & Z) || !!(s->flags & S) != !!(s->flags & O)) {
+        lt = !!(s->flags & S) != !!(s->flags & O);
+        if (w == 0x3a000000 ? !lt : lt || (s->flags & Z)) {
             t->pc = read_link(s);
         }
         return;
@@ -483,9 +487,9 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
     if (t.store) {
         s->addr[s->pending] = t.addr;
         s->value[s->pending++] = t.value;
-        if (t.clear64) {
+        if (t.store64) {
             s->addr[s->pending] = t.addr + 4;
-            s->value[s->pending++] = 0;
+            s->value[s->pending++] = t.high;
         }
     }
     if (commit) {
@@ -495,8 +499,8 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         s->pending = 0;
         s->commits++;
     }
-    if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 ||
-                                        s->pc == 0xb3c48 || s->pc == 0xed940)) {
+    if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 || s->pc == 0x1167e0 ||
+         s->pc == 0xb3c48 || s->pc == 0xed940 || s->pc == 0xb3d30)) {
         sony_bootstrap(s);
     }
     if (s->pc == s->stop) {
