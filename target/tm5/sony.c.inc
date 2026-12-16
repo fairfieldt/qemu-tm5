@@ -4913,6 +4913,18 @@ guest_store_fast:
         if (s->pending == TM5_STORES) {
             finish(s, "store-limit", 2);
         }
+        if (a >= 0xa0000 && a < 0xc0000 && a + n <= 0xc0000) {
+            uint64_t mask = (1ULL << (n * 8)) - 1;
+            t->addr = a | 0x40000000U;
+            t->missing[0] = n;
+            t->store = t->guest_store = true;
+            t->fetch = false;
+            t->guest = a;
+            t->width = n;
+            t->fetched = reg(s, x) & mask;
+            t->value = t->fetched;
+            return true;
+        }
         if (a + n <= ((uint32_t)VAIO_TOM << 16)) {
             uint32_t shift = (a & 3) * 8;
             uint64_t mask = (1ULL << (n * 8)) - 1;
