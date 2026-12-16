@@ -8,12 +8,19 @@
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
+#include "hw/char/serial-isa.h"
 #include "hw/dma/i8257.h"
 #include "hw/intc/i8259.h"
 #include "hw/ide/pci.h"
 #include "hw/ide/piix.h"
 #include "hw/pci/pci_host.h"
+#include "hw/rtc/mc146818rtc.h"
+#include "hw/timer/i8254.h"
+#include "qemu/timer.h"
+#include "system/block-backend.h"
+#include "system/ioport.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "hw/vaio-ec.h"
 #include "hw/vaio.h"
 #include "hw/isa/isa.h"
@@ -24,9 +31,36 @@ typedef struct {
     MachineState parent_obj;
     uint32_t config[6];
     unsigned supplied;
-    uint32_t bundle_limit;
+    uint64_t bundle_limit;
+    bool bundle_limit_set;
     bool send_f1;
+    bool no_trace;
+    bool no_strict;
+    char *save_mbr;
+    char *load_mbr;
 } SonyMachineState;
+
+static char *get_save_mbr(Object *obj, Error **errp)
+{
+    return g_strdup(((SonyMachineState *)obj)->save_mbr ?: "");
+}
+
+static void set_save_mbr(Object *obj, const char *value, Error **errp)
+{
+    g_free(((SonyMachineState *)obj)->save_mbr);
+    ((SonyMachineState *)obj)->save_mbr = *value ? g_strdup(value) : NULL;
+}
+
+static char *get_load_mbr(Object *obj, Error **errp)
+{
+    return g_strdup(((SonyMachineState *)obj)->load_mbr ?: "");
+}
+
+static void set_load_mbr(Object *obj, const char *value, Error **errp)
+{
+    g_free(((SonyMachineState *)obj)->load_mbr);
+    ((SonyMachineState *)obj)->load_mbr = *value ? g_strdup(value) : NULL;
+}
 
 static bool get_send_f1(Object *obj, Error **errp)
 {
@@ -38,20 +72,42 @@ static void set_send_f1(Object *obj, bool enable, Error **errp)
     ((SonyMachineState *)obj)->send_f1 = enable;
 }
 
+static bool get_trace(Object *obj, Error **errp)
+{
+    return !((SonyMachineState *)obj)->no_trace;
+}
+
+static void set_trace(Object *obj, bool enable, Error **errp)
+{
+    ((SonyMachineState *)obj)->no_trace = !enable;
+}
+
+static bool get_strict(Object *obj, Error **errp)
+{
+    return !((SonyMachineState *)obj)->no_strict;
+}
+
+static void set_strict(Object *obj, bool enable, Error **errp)
+{
+    ((SonyMachineState *)obj)->no_strict = !enable;
+}
+
 static char *get_bundle_limit(Object *obj, Error **errp)
 {
-    uint32_t limit = ((SonyMachineState *)obj)->bundle_limit;
-    return g_strdup_printf("%u", limit ? limit : 1600000000U);
+    SonyMachineState *ms = (SonyMachineState *)obj;
+    uint64_t limit = ms->bundle_limit_set ? ms->bundle_limit : 1600000000ULL;
+    return g_strdup_printf("%" PRIu64, limit);
 }
 
 static void set_bundle_limit(Object *obj, const char *value, Error **errp)
 {
-    uint32_t limit;
-    if (qemu_strtoui(value, NULL, 10, &limit) < 0 || !limit || *value == '-') {
-        error_setg(errp, "bundle-limit expects a positive 32-bit decimal count");
+    uint64_t limit;
+    if (qemu_strtou64(value, NULL, 10, &limit) < 0 || *value == '-') {
+        error_setg(errp, "bundle-limit expects a non-negative 64-bit decimal count (0 = unlimited)");
         return;
     }
     ((SonyMachineState *)obj)->bundle_limit = limit;
+    ((SonyMachineState *)obj)->bundle_limit_set = true;
 }
 
 static void vaio_intr(void *opaque, int line, int level)
@@ -70,6 +126,7 @@ typedef struct {
     MemoryRegion dma;
     AddressSpace dma_as;
     bool intx[PCI_NUM_PINS];
+    qemu_irq *pic;
 } VaioHost;
 
 /* The PCI master sees committed x86 RAM. Never feed a PRD through the
@@ -78,17 +135,26 @@ static MemTxResult vaio_dma_read(void *opaque, hwaddr addr, uint64_t *data,
                                  unsigned size, MemTxAttrs attrs)
 {
     SonyTM5 *v = opaque;
-    gpointer word;
-    uint32_t key = 0x80000000U | addr;
-    QEMU_LOCK_GUARD(&v->guest_lock);
+    uint64_t val = 0;
 
-    if (!v->guest_words || !g_hash_table_lookup_extended(v->guest_words,
-        GUINT_TO_POINTER(key), NULL, &word) ||
-        g_hash_table_contains(v->guest_words, GUINT_TO_POINTER(key + 1))) {
+    if (!v->guest_ram || addr + size > SONY_GUEST_RAM_SIZE) {
         return MEMTX_ERROR;
     }
-    *data = GPOINTER_TO_UINT(word);
-    fprintf(stderr, "dma-read %08x %08x\n", (uint32_t)addr, (uint32_t)*data);
+    if (v->strict) {
+        for (unsigned i = 0; i < size; i++) {
+            uint32_t a = addr + i;
+            if (!(qatomic_read(&v->guest_present[a >> 2]) & (1U << (a & 3)))) {
+                return MEMTX_ERROR;
+            }
+        }
+    }
+    for (unsigned i = 0; i < size; i++) {
+        val |= (uint64_t)v->guest_ram[addr + i] << (8 * i);
+    }
+    *data = val;
+    if (v->trace) {
+        fprintf(stderr, "dma-read %08x %08x\n", (uint32_t)addr, (uint32_t)val);
+    }
     return MEMTX_OK;
 }
 
@@ -96,15 +162,19 @@ static MemTxResult vaio_dma_write(void *opaque, hwaddr addr, uint64_t data,
                                   unsigned size, MemTxAttrs attrs)
 {
     SonyTM5 *v = opaque;
-    uint32_t key = 0x80000000U | addr;
-    QEMU_LOCK_GUARD(&v->guest_lock);
 
-    if (!v->guest_words) {
+    if (!v->guest_ram || addr + size > SONY_GUEST_RAM_SIZE) {
         return MEMTX_ERROR;
     }
-    g_hash_table_insert(v->guest_words, GUINT_TO_POINTER(key), GUINT_TO_POINTER(data));
-    g_hash_table_remove(v->guest_words, GUINT_TO_POINTER(key + 1));
-    fprintf(stderr, "dma-write %08x %08x\n", (uint32_t)addr, (uint32_t)data);
+    for (unsigned i = 0; i < size; i++) {
+        uint32_t a = addr + i;
+        v->guest_ram[a] = (data >> (8 * i)) & 0xff;
+        uint8_t cur = qatomic_read(&v->guest_present[a >> 2]);
+        qatomic_set(&v->guest_present[a >> 2], cur | (1U << (a & 3)));
+    }
+    if (v->trace) {
+        fprintf(stderr, "dma-write %08x %08x\n", (uint32_t)addr, (uint32_t)data);
+    }
     return MEMTX_OK;
 }
 
@@ -112,8 +182,8 @@ static const MemoryRegionOps vaio_dma_ops = {
     .read_with_attrs = vaio_dma_read,
     .write_with_attrs = vaio_dma_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static AddressSpace *vaio_dma_address_space(PCIBus *bus, void *opaque, int devfn)
@@ -134,7 +204,20 @@ static int vaio_map_irq(PCIDevice *dev, int pin)
 static void vaio_intx(void *opaque, int pin, int level)
 {
     VaioHost *host = opaque;
+    static const int pirq[PCI_NUM_PINS] = { 10, 11, 9, 11 };
+
     host->intx[pin] = level != 0;
+    if (host->pic) {
+        int irq = pirq[pin & 3];
+        int active = 0;
+        for (int i = 0; i < PCI_NUM_PINS; i++) {
+            if (pirq[i] == irq && host->intx[i]) {
+                active = 1;
+                break;
+            }
+        }
+        qemu_set_irq(host->pic[irq], active);
+    }
 }
 
 static void vaio_host_realize(DeviceState *dev, Error **errp)
@@ -169,7 +252,7 @@ static void vaio_storage_reset(void *opaque)
     vaio_ide_reset(ide->config);
 }
 
-static PCIBus *vaio_pci_init(SonyTM5 *v)
+static PCIBus *vaio_pci_init(SonyTM5 *v, qemu_irq *pic)
 {
     DeviceState *host = qdev_new("vaio-tm5-host");
     PCIBus *bus;
@@ -179,8 +262,9 @@ static PCIBus *vaio_pci_init(SonyTM5 *v)
     bus = PCI_HOST_BRIDGE(host)->bus;
     v->pci_mem = &((VaioHost *)host)->as;
     VaioHost *h = (VaioHost *)host;
-    qemu_mutex_init(&v->guest_lock);
-    memory_region_init_io(&h->dma, OBJECT(host), &vaio_dma_ops, v, "vaio.x86-dma", 0xa0000);
+    h->pic = pic;
+    memory_region_init_io(&h->dma, OBJECT(host), &vaio_dma_ops, v, "vaio.x86-dma",
+                          SONY_GUEST_RAM_SIZE);
     address_space_init(&h->dma_as, &h->dma, "vaio.x86-dma");
     pci_setup_iommu(bus, &vaio_dma_bus, h);
     pci_create_simple(bus, PCI_DEVFN(0x0c, 0), "VGA");
@@ -189,6 +273,123 @@ static PCIBus *vaio_pci_init(SonyTM5 *v)
     ide->config_write = vaio_ide_write;
     qemu_register_reset(vaio_storage_reset, ide);
     return bus;
+}
+
+typedef struct {
+    MemoryRegion pm_io;
+    MemoryRegion smi_io;
+    MemoryRegion port61_io;
+    MemoryRegion a20_io;
+    SonyTM5 *sony;
+    PITCommonState *pit;
+    uint8_t port61;
+    uint8_t refresh;
+    uint8_t a20;
+} VaioPlatformIO;
+
+static uint64_t vaio_tm5_pm_read(void *opaque, hwaddr addr, unsigned size)
+{
+    VaioPlatformIO *p = opaque;
+    SonyTM5 *v = p->sony;
+
+    if (addr >= 8 && addr <= 11) {
+        uint32_t timer = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                  3579545, NANOSECONDS_PER_SECOND);
+        return (timer & 0xffffff) >> (8 * (addr - 8));
+    }
+    return ldn_le_p(v->pm + addr, size);
+}
+
+static void vaio_tm5_pm_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    VaioPlatformIO *p = opaque;
+    SonyTM5 *v = p->sony;
+
+    vaio_pm_store(v->pm, v->eeprom, addr, val, size);
+}
+
+static const MemoryRegionOps vaio_tm5_pm_ops = {
+    .read = vaio_tm5_pm_read,
+    .write = vaio_tm5_pm_write,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static uint64_t vaio_tm5_smi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return ((VaioPlatformIO *)opaque)->sony->smi_command;
+}
+
+static void vaio_tm5_smi_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    SonyTM5 *v = ((VaioPlatformIO *)opaque)->sony;
+    vaio_smi_latch(v->pmu, &v->smi_command, val);
+    v->smi = true;
+}
+
+static const MemoryRegionOps vaio_tm5_smi_ops = {
+    .read = vaio_tm5_smi_read,
+    .write = vaio_tm5_smi_write,
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static uint64_t vaio_tm5_port61_read(void *opaque, hwaddr addr, unsigned size)
+{
+    VaioPlatformIO *p = opaque;
+    PITChannelInfo info = { 0 };
+
+    if (p->pit) {
+        pit_get_channel_info(p->pit, 2, &info);
+    }
+    p->refresh ^= 0x10;
+    return (p->port61 & 0x0f) | p->refresh | (info.out ? 0x20 : 0);
+}
+
+static void vaio_tm5_port61_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    VaioPlatformIO *p = opaque;
+    p->port61 = val & 0x0f;
+    if (p->pit) {
+        pit_set_gate(p->pit, 2, val & 1);
+    }
+}
+
+static const MemoryRegionOps vaio_tm5_port61_ops = {
+    .read = vaio_tm5_port61_read,
+    .write = vaio_tm5_port61_write,
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static uint64_t vaio_tm5_a20_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return ((VaioPlatformIO *)opaque)->a20;
+}
+
+static void vaio_tm5_a20_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    VaioPlatformIO *p = opaque;
+    if ((val & 1) && !(p->a20 & 1)) {
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    }
+    p->a20 = val & 2;
+}
+
+static const MemoryRegionOps vaio_tm5_a20_ops = {
+    .read = vaio_tm5_a20_read,
+    .write = vaio_tm5_a20_write,
+    .valid = { .min_access_size = 1, .max_access_size = 1 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static void vaio_tm5_rtc_reset(void *opaque)
+{
+    MC146818RtcState *rtc = opaque;
+    rtc->no_ps2_century = true;
+    for (unsigned i = 0; i < sizeof(vaio_cmos); i++) {
+        mc146818rtc_set_cmos_data(rtc, 0x10 + i, vaio_cmos[i]);
+    }
 }
 
 /* Post-setup fixture inferred from LongRun and PCI, not reset defaults. */
@@ -277,22 +478,33 @@ static void vaio_init(MachineState *ms)
         error_report("unrecognized Sony flash image");
         exit(EXIT_FAILURE);
     }
+    SonyMachineState *sms = (SonyMachineState *)ms;
     s = cpu_env(cpu_create(ms->cpu_type));
     s->sony = g_new0(SonyTM5, 1);
-    s->sony->config_override = ((SonyMachineState *)ms)->supplied >= 4;
-    memcpy(s->sony->config, native_config((SonyMachineState *)ms),
+    s->sony->config_override = sms->supplied >= 4;
+    s->sony->trace = !sms->no_trace;
+    s->sony->digest = !sms->no_trace;
+    s->sony->strict = !sms->no_strict;
+    s->sony->guest_ram = g_malloc0(SONY_GUEST_BACKING_SIZE);
+    s->sony->guest_present = g_malloc0(SONY_GUEST_BACKING_SIZE >> 2);
+    memset(s->sony->guest_present + (0xa8000 >> 2), 0x0f, 4);
+    memcpy(s->sony->config, native_config(sms),
            sizeof(s->sony->config));
-    s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
+    if (s->sony->digest) {
+        s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
+    }
     s->start = SONY_CMS;
     s->end = SONY_OEM;
     s->sony->pool_base = SONY_POOL_BASE;
     s->sony->pool_end = SONY_POOL_END;
     s->pc = 0x11add0;
-    s->budget = ((SonyMachineState *)ms)->bundle_limit;
-    if (!s->budget) {
-        s->budget = 1600000000;
+    if (sms->bundle_limit_set) {
+        s->budget = sms->bundle_limit ? sms->bundle_limit : UINT64_MAX;
+    } else {
+        s->budget = !sms->no_trace ? 1600000000ULL : UINT64_MAX;
     }
-    s->sony->send_f1 = ((SonyMachineState *)ms)->send_f1;
+    s->sony->send_f1 = sms->send_f1;
+    s->sony->save_mbr = sms->save_mbr ? g_strdup(sms->save_mbr) : NULL;
     s->stop = UINT32_MAX;
     s->data_base = 0;
     s->data_len = 16 << 20;
@@ -308,10 +520,115 @@ static void vaio_init(MachineState *ms)
     memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);
     memory_region_set_readonly(code, true);
     ISABus *isa = isa_bus_new(NULL, get_system_memory(), get_system_io(), &error_fatal);
-    isa_bus_register_input_irqs(isa, i8259_init(isa, qemu_allocate_irq(vaio_intr, s->sony, 0)));
+    qemu_irq *i8259 = i8259_init(isa, qemu_allocate_irq(vaio_intr, s->sony, 0));
+    isa_bus_register_input_irqs(isa, i8259);
     i8257_dma_init(OBJECT(ms), isa, false);
     vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
-    s->sony->pci = vaio_pci_init(s->sony);
+    if (!s->sony->strict) {
+        VaioPlatformIO *pio = g_new0(VaioPlatformIO, 1);
+        pio->sony = s->sony;
+        ISADevice *pit = i8254_pit_init(isa, 0x40, 0, NULL);
+        pio->pit = PIT_COMMON(pit);
+        MC146818RtcState *rtc = mc146818_rtc_init(isa, 2000, NULL);
+        vaio_tm5_rtc_reset(rtc);
+        qemu_register_reset(vaio_tm5_rtc_reset, rtc);
+        serial_hds_isa_init(isa, 0, MAX_ISA_SERIAL_PORTS);
+        memory_region_init_io(&pio->pm_io, OBJECT(ms), &vaio_tm5_pm_ops, pio,
+                              "vaio.pm", sizeof(s->sony->pm));
+        memory_region_add_subregion_overlap(get_system_io(), 0x8000, &pio->pm_io, 5);
+        memory_region_init_io(&pio->smi_io, OBJECT(ms), &vaio_tm5_smi_ops, pio,
+                              "vaio.smi", 1);
+        memory_region_add_subregion_overlap(get_system_io(), 0xb1, &pio->smi_io, 5);
+        memory_region_init_io(&pio->port61_io, OBJECT(ms), &vaio_tm5_port61_ops, pio,
+                              "vaio.port61", 1);
+        memory_region_add_subregion_overlap(get_system_io(), 0x61, &pio->port61_io, 5);
+        memory_region_init_io(&pio->a20_io, OBJECT(ms), &vaio_tm5_a20_ops, pio,
+                              "vaio.a20", 1);
+        memory_region_add_subregion_overlap(get_system_io(), 0x92, &pio->a20_io, 5);
+    }
+    s->sony->pci = vaio_pci_init(s->sony, !s->sony->strict ? i8259 : NULL);
+    if (sms->load_mbr) {
+        FILE *fp = fopen(sms->load_mbr, "rb");
+        if (!fp) {
+            error_report("cannot open load-mbr snapshot: %s", sms->load_mbr);
+            exit(EXIT_FAILURE);
+        }
+        char magic[8];
+        if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, "TM5S0001", 8)) {
+            error_report("invalid TM5 snapshot magic");
+            exit(EXIT_FAILURE);
+        }
+        SonyTM5 *v = s->sony;
+        uint8_t *saved_code = v->code;
+        uint8_t *saved_gram = v->guest_ram;
+        uint8_t *saved_gpres = v->guest_present;
+        GChecksum *saved_path = v->path;
+        PCIBus *saved_pci = v->pci;
+        AddressSpace *saved_pcimem = v->pci_mem;
+        bool saved_trace = v->trace, saved_digest = v->digest, saved_strict = v->strict;
+        char *saved_save = v->save_mbr;
+        uint8_t *saved_data = s->data;
+        uint8_t *saved_rom = s->rom;
+        uint64_t saved_budget = s->budget;
+
+        if (fread(s, sizeof(*s), 1, fp) != 1 ||
+            fread(v, sizeof(*v), 1, fp) != 1) {
+            error_report("truncated TM5 snapshot header");
+            exit(EXIT_FAILURE);
+        }
+        s->data = saved_data;
+        s->rom = saved_rom;
+        s->sony = v;
+        s->budget = saved_budget;
+        v->code = saved_code;
+        v->guest_ram = saved_gram;
+        v->guest_present = saved_gpres;
+        v->path = saved_path;
+        v->pci = saved_pci;
+        v->pci_mem = saved_pcimem;
+        v->remap = NULL;
+        v->trace = saved_trace;
+        v->digest = saved_digest;
+        v->strict = saved_strict;
+        v->save_mbr = saved_save;
+        v->mbr_saved = true;
+        v->tags = g_hash_table_new(g_direct_hash, g_direct_equal);
+        uint32_t ntags = 0;
+        if (fread(&ntags, sizeof(ntags), 1, fp) != 1) {
+            error_report("truncated TM5 snapshot tags");
+            exit(EXIT_FAILURE);
+        }
+        for (uint32_t i = 0; i < ntags; i++) {
+            uint32_t kv[2];
+            if (fread(kv, sizeof(kv), 1, fp) != 1) {
+                error_report("truncated TM5 snapshot tag entry");
+                exit(EXIT_FAILURE);
+            }
+            g_hash_table_insert(v->tags, GUINT_TO_POINTER(kv[0]), GUINT_TO_POINTER(kv[1]));
+        }
+        if (fread(s->data, 1, s->data_len, fp) != s->data_len ||
+            fread(v->code, 1, s->end, fp) != s->end ||
+            fread(v->guest_ram, 1, SONY_GUEST_BACKING_SIZE, fp) != SONY_GUEST_BACKING_SIZE ||
+            fread(v->guest_present, 1, SONY_GUEST_BACKING_SIZE >> 2, fp) != (SONY_GUEST_BACKING_SIZE >> 2)) {
+            error_report("truncated TM5 snapshot memory");
+            exit(EXIT_FAILURE);
+        }
+        fclose(fp);
+        v->mbr_post_reset = true;
+        if (!v->strict) {
+            v->local[0x1e] &= ~0x1000U;
+        }
+        /* Load current disk's MBR sector 0 into 0x7c00 so any disk works with one snapshot. */
+        DriveInfo *dinfo = drive_get(IF_IDE, 0, 0);
+        if (dinfo) {
+            BlockBackend *blk = blk_by_legacy_dinfo(dinfo);
+            if (blk && blk_pread(blk, 0, 512, v->guest_ram + 0x7c00, 0) >= 0) {
+                memset(v->guest_present + (0x7c00 >> 2), 0x0f, 128);
+            }
+        }
+        fprintf(stderr, "Loaded TM5 MBR snapshot %s (pc=%08x bundles=%" PRIu64 ")\n",
+                sms->load_mbr, s->pc, s->steps);
+    }
 }
 
 static void vaio_class_init(MachineClass *mc)
@@ -324,13 +641,20 @@ static void vaio_class_init(MachineClass *mc)
     mc->no_floppy = true;
     mc->no_cdrom = true;
     mc->no_parallel = true;
-    mc->no_serial = true;
     object_class_property_add_str(OBJECT_CLASS(mc), "native-config",
                                   get_native_config, set_native_config);
     object_class_property_add_str(OBJECT_CLASS(mc), "bundle-limit",
                                   get_bundle_limit, set_bundle_limit);
     object_class_property_add_bool(OBJECT_CLASS(mc), "send-f1",
                                    get_send_f1, set_send_f1);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "trace",
+                                   get_trace, set_trace);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "strict",
+                                   get_strict, set_strict);
+    object_class_property_add_str(OBJECT_CLASS(mc), "save-mbr",
+                                  get_save_mbr, set_save_mbr);
+    object_class_property_add_str(OBJECT_CLASS(mc), "load-mbr",
+                                  get_load_mbr, set_load_mbr);
 }
 
 DEFINE_MACHINE_EXTENDED("vaio-c1msx", MACHINE, SonyMachineState,

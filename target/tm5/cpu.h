@@ -19,12 +19,30 @@ OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 #define SONY_POOL_PAGES 64U
 #define SONY_POOL_END 0x304000U
 #define SONY_POOL_BASE (SONY_POOL_END - SONY_POOL_PAGES * 4096U)
+#define SONY_GUEST_RAM_SIZE (112U << 20)
+#define SONY_GUEST_BACKING_SIZE (SONY_GUEST_RAM_SIZE + 8192U)
+
+static inline uint32_t sony_guest_offset(uint32_t key)
+{
+    uint32_t addr = key & 0x7fffffffU;
+    if (likely(addr < SONY_GUEST_RAM_SIZE)) {
+        return addr;
+    }
+    if ((addr & ~4095U) == (256U << 20)) {
+        return SONY_GUEST_RAM_SIZE + (addr & 4095U);
+    }
+    if ((addr & ~4095U) == (512U << 20)) {
+        return SONY_GUEST_RAM_SIZE + 4096U + (addr & 4095U);
+    }
+    g_assert_not_reached();
+}
 
 typedef struct SonyTM5 {
     uint8_t *code;
     bool published[(SONY_OEM - SONY_WARM_BASE) / 32];
     uint32_t pool_base, pool_end;
-    uint32_t clock_origin, cache_queries, clock_offset;
+    uint64_t clock_origin;
+    uint32_t cache_queries, clock_offset;
     uint64_t idle;
     uint32_t s48, s56;
     uint32_t bounds[2];
@@ -34,7 +52,11 @@ typedef struct SonyTM5 {
     uint32_t remap_reads, remap_writes;
     bool config_override;
     GHashTable *tags;
-    GHashTable *guest_words;
+    uint8_t *guest_ram;
+    uint8_t *guest_present;
+    bool trace;
+    bool digest;
+    bool strict;
     uint8_t pmu[256], isa[256];
     uint8_t pm[256], eeprom[256];
     bool pmu_valid[256], isa_valid[256];
@@ -85,20 +107,24 @@ typedef struct SonyTM5 {
         bool link_valid, valid84, valid85;
     } output;
     bool saved_wide_valid[2];
-    uint32_t pit_start;
+    uint64_t pit_start;
     uint16_t pit_latch;
     uint8_t pit_latched;
-    QemuMutex guest_lock;
+    char *save_mbr;
+    bool mbr_saved;
+    bool mbr_post_reset;
 } SonyTM5;
 
 typedef struct CPUArchState {
-    uint32_t pc, r[64], flags, steps, commits;
+    uint32_t pc, r[64], flags;
+    uint64_t steps, commits;
     uint64_t initialized;
     uint32_t link;
     bool link_valid;
     uint32_t pending, addr[TM5_STORES], value[TM5_STORES];
     uint8_t missing[TM5_STORES];
-    uint32_t start, end, stop, budget;
+    uint32_t start, end, stop;
+    uint64_t budget;
     uint32_t rom_base, rom_len, data_base, data_len;
     uint8_t *data, *rom;
     SonyTM5 *sony;

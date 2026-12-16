@@ -25,6 +25,13 @@ static void translate(DisasContextBase *db, CPUState *cs)
 {
     CPUTM5State *env = cpu_env(cs);
     vaddr pc = db->pc_next;
+
+    if (env->sony) {
+        db->pc_next += 8;
+        gen_helper_run_sony(tcg_env);
+        db->is_jmp = DISAS_TOO_MANY;
+        return;
+    }
     uint32_t a = translator_ldl_end(env, db, pc, MO_LE);
     uint32_t b = translator_ldl_end(env, db, pc + 4, MO_LE);
     uint32_t c = 0, d = 0;

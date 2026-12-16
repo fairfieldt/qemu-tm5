@@ -2,6 +2,7 @@
 /* Recovered TM5 integer bundles. Evaluate against old state before publication. */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/timer.h"
 #include "fpu/softfloat.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
@@ -20,7 +21,7 @@
 #define O 8
 
 typedef struct Delta {
-    uint32_t r[64], flags, pc, addr, value;
+    uint32_t flags, pc, addr, addr2, value;
     uint64_t writes;
     bool store, store64;
     bool guest_store;
@@ -47,17 +48,46 @@ typedef struct Delta {
     uint32_t idle, iram_index, iram_base, iram_length;
     uint32_t csr_value, guest, width, fetched, mem_k, mem_atom;
     uint64_t local_value;
-    bool wide_write;
-    unsigned wide_index;
-    uint64_t wide_value;
-    uint16_t wide_high;
+    bool wide_write, wide_write2;
+    unsigned wide_index, wide_index2;
+    uint64_t wide_value, wide_value2;
+    uint16_t wide_high, wide_high2;
     bool out8, in8;
     bool out16, in16, out32, in32;
     uint32_t port_dword;
     uint16_t port_word;
     uint8_t rtc;
+    uint8_t port_reg;
     uint16_t port;
+    bool trap;
+    bool trap_user;
+    bool force_supervisor;
+    uint32_t trap_vec;
+    uint32_t trap_addr;
+    uint32_t r[64];
 } Delta;
+
+#define SONY_TRACE(v, ...) do { if ((v)->trace) { fprintf(stderr, __VA_ARGS__); } } while (0)
+
+typedef struct {
+    bool valid;
+    uint32_t pc;
+    uint32_t r[64];
+    uint64_t initialized;
+    uint32_t flags, link, eflags, from;
+    bool link_valid;
+    uint32_t local84, local85;
+    bool valid84, valid85;
+} TM5CommitSnap;
+
+static TM5CommitSnap tm5_commit_snap;
+
+static uint32_t tm5_last_pc[16];
+static unsigned tm5_last_pc_idx;
+uint32_t tm5_alias_addr[8];
+uint32_t tm5_alias_end[8];
+uint8_t tm5_alias_valid;
+uint64_t tm5_alias_hits;
 
 static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
 {
@@ -65,7 +95,43 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
     bool first = true;
     int i;
 
-    printf("{\"stop\":\"%s\",\"pc\":%u,\"bundles\":%u,\"commits\":%u,"
+    if (status && s->sony && !s->sony->trace) {
+        uint8_t *code = s->sony->code;
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        if (s->pc >= s->start && s->pc + 8 <= s->end) {
+            a = ldl_le_p(code + s->pc);
+            b = ldl_le_p(code + s->pc + 4);
+            if (!(b & 0x60000000U) && s->pc + 16 <= s->end) {
+                c = ldl_le_p(code + s->pc + 8);
+                d = ldl_le_p(code + s->pc + 12);
+            }
+        }
+        fprintf(stderr, "STOP %s pc=%08x words=%08x %08x %08x %08x bundles=%" PRIu64
+                " gcs=%04x gip=%08x glin=%08x cr0=%08x eflags=%08x csr33=%08x s49=%x intr=%d\n",
+                reason, s->pc, a, b, c, d, s->steps,
+                s->sony->csr[17], s->r[8], s->r[11] + s->r[8], s->sony->local[0x23],
+                s->sony->csr[0], s->sony->csr[33], s->sony->s49, qatomic_read(&s->sony->intr));
+        fprintf(stderr, "LAST_PCS:");
+        for (unsigned k = 0; k < 16; k++) {
+            fprintf(stderr, " %06x", tm5_last_pc[(tm5_last_pc_idx + k) & 15]);
+        }
+        fprintf(stderr, "\n");
+        if (s->pc >= s->start + 32 && s->pc + 32 <= s->end) {
+            fprintf(stderr, "CODE_DUMP around %08x:\n", s->pc);
+            for (uint32_t pa = s->pc - 48; pa < s->pc + 48; pa += 8) {
+                fprintf(stderr, "  %08x: %08x %08x\n", pa,
+                        ldl_le_p(code + pa), ldl_le_p(code + pa + 4));
+            }
+            fprintf(stderr, "R32..39: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    s->r[32], s->r[33], s->r[34], s->r[35],
+                    s->r[36], s->r[37], s->r[38], s->r[39]);
+            fprintf(stderr, "R40..47: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    s->r[40], s->r[41], s->r[42], s->r[43],
+                    s->r[44], s->r[45], s->r[46], s->r[47]);
+        }
+    }
+
+    printf("{\"stop\":\"%s\",\"pc\":%u,\"bundles\":%" PRIu64 ",\"commits\":%" PRIu64 ","
            "\"pending\":%u,\"flags\":%u,\"regs\":{",
            reason, s->pc, s->steps, s->commits, s->pending, s->flags);
     for (i = 0; i < 62; i++) {
@@ -160,7 +226,7 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
         printf("\"");
         printf(",\"path\":\"%s\",\"pairs\":%u,\"seeded\":%s,"
                "\"cs\":%u,\"eflags\":%u,\"cr0\":%u,\"ram\":\"",
-               g_checksum_get_string(v->path), v->installed,
+               v->path ? g_checksum_get_string(v->path) : "", v->installed,
                v->seeded ? "true" : "false", v->csr[17], v->csr[0],
                v->local[0x23]);
         printf("%02x", s->data[0x2537b1 - s->data_base]);
@@ -179,51 +245,51 @@ static G_NORETURN void finish(CPUTM5State *s, const char *reason, int status)
     cpu_loop_exit(cs);
 }
 
-static uint32_t reg(CPUTM5State *s, unsigned r)
+static inline uint32_t reg(CPUTM5State *s, unsigned r)
 {
     if (r == 63) {
         return 0;
     }
-    if (!(s->initialized & (1ULL << r))) {
+    if (unlikely(!(s->initialized & (1ULL << r)))) {
         finish(s, "uninitialized-register", 2);
     }
     return s->r[r];
 }
 
-static void put(CPUTM5State *s, Delta *t, unsigned r, uint32_t v)
+static inline void put(CPUTM5State *s, Delta *t, unsigned r, uint32_t v)
 {
     if (r == 62) {
         return;
     }
-    if (r == 63 || (t->writes & (1ULL << r))) {
+    if (unlikely(r == 63 || (t->writes & (1ULL << r)))) {
         finish(s, "destination", 2);
     }
     t->writes |= 1ULL << r;
     t->r[r] = v;
 }
 
-static uint32_t read_link(CPUTM5State *s)
+static inline uint32_t read_link(CPUTM5State *s)
 {
-    if (!s->link_valid) {
+    if (unlikely(!s->link_valid)) {
         finish(s, "uninitialized-link", 2);
     }
     return s->link;
 }
 
-static void write_link(CPUTM5State *s, Delta *t, uint32_t value)
+static inline void write_link(CPUTM5State *s, Delta *t, uint32_t value)
 {
-    if (t->link_valid) {
+    if (unlikely(t->link_valid)) {
         finish(s, "link-collision", 2);
     }
     t->link_valid = true;
     t->link = value;
 }
 
-static void compare(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b)
+static inline void compare(CPUTM5State *s, Delta *t, uint32_t a, uint32_t b)
 {
     uint32_t v = a - b;
 
-    if (t->flags) {
+    if (unlikely(t->flags)) {
         finish(s, "flags-collision", 2);
     }
     t->flags = VALID | (!v ? Z : 0) | (v >> 31 ? S : 0) | (a < b ? C : 0)
@@ -242,7 +308,8 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
     uint32_t a, b, v;
     uint32_t imm = (int8_t)w;
 
-    if (w == NOP || w == 0x14800003 || w == 0x118fffff) {
+    if (w == NOP || w == 0x14800003 || w == 0x118fffff ||
+        (s->sony && !s->sony->strict && (op >> 3) == 0x29)) {
         return;
     }
     if (slot1 && (w & 0xfff03fff) == 0x46003a03) {
@@ -252,6 +319,93 @@ static void alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
     if (slot1 && (w & ~0xfcU) == 0x46803a03) {
         write_link(s, t, reg(s, y) & (s->sony ? ~7U : ~0U));
         return;
+    }
+    /* Fast path: common 32-bit integer ops that never overlap sony_alu. */
+    switch (op) {
+    case 0x100:
+    case 0x110:
+    case 0x118:
+    case 0x120:
+    case 0x130:
+    case 0x138:
+    case 0x170:
+        if ((w & 3) == 3) {
+            if (op == 0x118 && x == y) {
+                put(s, t, d, 0);
+                return;
+            }
+            a = reg(s, x);
+            b = reg(s, y);
+            if (op == 0x170) {
+                compare(s, t, a, b);
+            }
+            v = op == 0x110 ? a & ~b : op == 0x118 ? a ^ b :
+                op == 0x100 ? a + b : op == 0x120 ? a & b :
+                op == 0x138 ? a | b : a - b;
+            put(s, t, d, v);
+            return;
+        }
+        break;
+    case 0x103:
+        put(s, t, d, reg(s, x) + imm);
+        return;
+    case 0x123:
+        put(s, t, d, reg(s, x) & imm);
+        return;
+    case 0x163:
+        v = reg(s, x) & imm;
+        compare(s, t, v, 0);
+        put(s, t, d, v);
+        return;
+    case 0x13b:
+        if (w & 255) {
+            put(s, t, d, reg(s, x) | imm);
+            return;
+        }
+        break;
+    case 0x173:
+        a = reg(s, x);
+        compare(s, t, a, imm);
+        put(s, t, d, a - imm);
+        return;
+    case 0x093:
+    case 0x09b:
+    case 0x0a3:
+        if (imm <= 31) {
+            a = reg(s, x);
+            v = op == 0x0a3 ? (a << imm) | (a >> ((32 - imm) & 31)) :
+                op == 0x093 ? a << imm : a >> imm;
+            put(s, t, d, v);
+            return;
+        }
+        break;
+    case 0x183:
+    case 0x1a3:
+    case 0x1e3:
+    case 0x1bb:
+    case 0x1f3:
+        if (*has_literal && !slot1 && !(w & 255)) {
+            *has_literal = false;
+            a = reg(s, x);
+            if (op == 0x1e3) {
+                v = a & literal;
+                compare(s, t, v, 0);
+            } else if (op == 0x1f3) {
+                compare(s, t, a, literal);
+                v = a - literal;
+            } else if (op == 0x1a3) {
+                v = a & literal;
+            } else if (op == 0x1bb) {
+                v = a | literal;
+            } else {
+                v = a + literal;
+            }
+            put(s, t, d, v);
+            return;
+        }
+        break;
+    default:
+        break;
     }
     if (s->sony && sony_alu(s, t, w, slot1, has_literal, literal)) {
         return;
@@ -490,6 +644,9 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         if (!!(s->flags & (cc < 4 ? C : (cc & 2) ? (Z | C) : Z)) == (cc & 1)) {
             return;
         }
+        if (!s->sony->strict && (w & 0x01000000)) {
+            t->from = true;
+        }
         t->pc = read_link(s);
         return;
     } else if (s->sony && (w >> 23 == 0x112 || w >> 23 == 0x110) && s->pc >= s->sony->pool_base &&
@@ -520,7 +677,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         t->csr_write = true;
         t->csr = 64 + 49;
         t->csr_value = 3;
-        fprintf(stderr, "longrun-resume %08x %08x\n", s->pc, t->pc);
+        SONY_TRACE(v, "longrun-resume %08x %08x\n", s->pc, t->pc);
         return;
     } else if (s->sony && w == 0x00400000) {
         if (!s->sony->dispatch_valid) {
@@ -534,7 +691,8 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
             finish(s, "pc-alignment", 2);
         }
     } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
-               ((w & 0xfd800000) == 0xe9000000 ||
+               ((!s->sony->strict && (w & 0xe1800000) == 0xe1000000) ||
+                (w & 0xfd800000) == 0xe9000000 ||
                 (w & 0xfd800000) == 0xed000000 ||
                 (w & 0xfd800000) == 0xf9000000 ||
                 (w & 0xfd800000) == 0xfd000000 ||
@@ -546,12 +704,24 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
         return;
     } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
-               (w & 0xfd800000) == 0xa9000000) {
+               ((!s->sony->strict && (w & 0xe1800000) == 0xa1000000) ||
+                (w & 0xfd800000) == 0xa9000000)) {
         if (!(s->flags & VALID)) {
             finish(s, "uninitialized-flags", 2);
         }
+        lt = !!(s->flags & O) != !!(s->flags & S);
+        switch (cc & ~1) {
+        case 0: take = s->flags & O; break;
+        case 2: take = s->flags & C; break;
+        case 4: take = s->flags & Z; break;
+        case 6: take = s->flags & (C | Z); break;
+        case 8: take = s->flags & S; break;
+        case 12: take = lt; break;
+        case 14: take = lt || (s->flags & Z); break;
+        default: finish(s, "condition", 2);
+        }
         t->from = true;
-        if (!!(s->flags & Z) != (cc & 1)) {
+        if (take != !!(cc & 1)) {
             t->pc = target;
         }
         return;
@@ -562,6 +732,9 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         }
         lt = !!(s->flags & O) != !!(s->flags & S);
         switch (cc & ~1) {
+        case 0:
+            take = s->flags & O;
+            break;
         case 2:
             take = s->flags & C;
             break;
@@ -597,7 +770,7 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
     t->pc = target;
 }
 
-void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+static bool bundle_exec(CPUTM5State *s, Delta *tp, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
     int form = (b >> 29) & 3;
     bool commit = (form == 0 ? d : b) >> 31;
@@ -615,22 +788,52 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
                                   ((b >> 20) & 0x1ff) == 0x1e2 ||
                                   ((b >> 20) & 0x1ff) == 0x1f2));
     bool second = form != 3 && !(form == 2 && literal);
-    Delta t = { .pc = s->pc + (form == 0 ? 16 : 8),
-                .mem_k = form <= 1 ? ((form ? b : d) & 3) : 0,
-                .mem_atom = form <= 1 ? (form ? b : d) : 0 };
+    memset(tp, 0, offsetof(Delta, r));
+    tp->pc = s->pc + (form == 0 ? 16 : 8);
+    tp->mem_k = form <= 1 ? ((form ? b : d) & 3) : 0;
+    tp->mem_atom = form <= 1 ? (form ? b : d) : 0;
     int i;
 
-    if (s->pc < s->start || t.pc > s->end) {
+    if (s->sony && s->sony->save_mbr && !s->sony->mbr_saved &&
+        s->pc == 0x10b5b0 && !s->pending && (s->r[8] + s->r[11]) == 0x7c00) {
+        SonyTM5 *v = s->sony;
+        v->mbr_saved = true;
+        FILE *fp = fopen(v->save_mbr, "wb");
+        if (fp) {
+            uint32_t ntags = v->tags ? g_hash_table_size(v->tags) : 0;
+            fwrite("TM5S0001", 1, 8, fp);
+            fwrite(s, sizeof(*s), 1, fp);
+            fwrite(v, sizeof(*v), 1, fp);
+            fwrite(&ntags, sizeof(ntags), 1, fp);
+            if (v->tags) {
+                GHashTableIter iter;
+                gpointer k, val;
+                g_hash_table_iter_init(&iter, v->tags);
+                while (g_hash_table_iter_next(&iter, &k, &val)) {
+                    uint32_t kv[2] = { GPOINTER_TO_UINT(k), GPOINTER_TO_UINT(val) };
+                    fwrite(kv, sizeof(kv), 1, fp);
+                }
+            }
+            fwrite(s->data, 1, s->data_len, fp);
+            fwrite(v->code, 1, s->end, fp);
+            fwrite(v->guest_ram, 1, SONY_GUEST_BACKING_SIZE, fp);
+            fwrite(v->guest_present, 1, SONY_GUEST_BACKING_SIZE >> 2, fp);
+            fclose(fp);
+            fprintf(stderr, "Saved TM5 MBR snapshot %s (bundles=%" PRIu64 ")\n",
+                    v->save_mbr, s->steps);
+        }
+    }
+    if (s->pc < s->start || tp->pc > s->end) {
         finish(s, "unmapped", 2);
     }
-    if (s->sony && t.pc > SONY_IRAM + 0x2000 &&
-        (s->pc < s->sony->pool_base || t.pc > s->sony->pool_end ||
+    if (s->sony && tp->pc > SONY_IRAM + 0x2000 &&
+        (s->pc < s->sony->pool_base || tp->pc > s->sony->pool_end ||
          !s->sony->published[(s->pc - SONY_WARM_BASE) / 32] ||
-         !s->sony->published[(t.pc - 1 - SONY_WARM_BASE) / 32])) {
+         !s->sony->published[(tp->pc - 1 - SONY_WARM_BASE) / 32])) {
         finish(s, "uninstalled-code", 2);
     }
     if (s->sony && s->pc >= SONY_IRAM && s->pc < SONY_IRAM + 0x2000 &&
-        (s->sony->iram_cursor || t.pc > SONY_IRAM + s->sony->iram_length)) {
+        (s->sony->iram_cursor || tp->pc > SONY_IRAM + s->sony->iram_length)) {
         finish(s, "missing-overlay", 2);
     }
     if (s->sony && s->sony->iram_base == 0x2000 && s->pc == SONY_IRAM + 0x68 &&
@@ -678,10 +881,10 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         v->csr[59] = v->output.from;
         v->ext[59] = v->output.ip;
         v->ext[56] = s->pc;
-        put(s, &t, 48, constraint ? 15 : 30);
-        t.pc = 0x11a8a0;
-        fprintf(stderr, "trap %08x %08x %08x %d\n", s->pc, v->output.ip, t.pc,
-                constraint ? 15 : 30);
+        put(s, tp, 48, constraint ? 15 : 30);
+        tp->pc = 0x11a8a0;
+        SONY_TRACE(v, "trap %08x %08x %08x %d\n", s->pc, v->output.ip, tp->pc,
+                   constraint ? 15 : 30);
         goto publish;
     }
     if (s->sony && s->pc == SONY_IRAM + 0x940 && a == 0xaa80012e &&
@@ -702,62 +905,108 @@ void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t
         v->ext[59] = 0x040008b8;
         v->ext[56] = 0x04000940;
         v->lookup.valid = false;
-        put(s, &t, 48, 23);
-        t.pc = 0x11a8a0;
-        fprintf(stderr, "trap %08x %08x %08x 23\n", s->pc, SONY_IRAM + 0x8b8, t.pc);
+        put(s, tp, 48, 23);
+        tp->pc = 0x11a8a0;
+        SONY_TRACE(v, "trap %08x %08x %08x 23\n", s->pc, SONY_IRAM + 0x8b8, tp->pc);
         goto publish;
     }
     if (form != 1) {
-        alu(s, &t, b & 0x1fffffff, false, &literal, a);
+        alu(s, tp, b & 0x1fffffff, false, &literal, a);
     }
     if (second) {
-        alu(s, &t, form ? a : c, true, &literal, 0);
+        alu(s, tp, form ? a : c, true, &literal, 0);
     }
     if (literal && a != NOP && (!s->sony || a) &&
         !(s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end && a == 0xdeadbabe)) {
         finish(s, "unconsumed-literal", 2);
     }
     if (form == 0 || form == 1) {
-        lsu(s, &t, form ? b & 0x1fffffff : d & 0x7fffffff);
-        if ((t.dram_read || t.dram_write) && !commit) {
-            finish(s, "dram-access", 2);
-        }
-        if (t.publish && !commit) {
-            finish(s, "sync-pending", 2);
+        lsu(s, tp, form ? b & 0x1fffffff : d & 0x7fffffff);
+        if (!tp->trap) {
+            if ((tp->dram_read || tp->dram_write) && !commit) {
+                finish(s, "dram-access", 2);
+            }
+            if (tp->publish && !commit) {
+                finish(s, "sync-pending", 2);
+            }
         }
     }
-    if (form == 3 || (form == 0 && (b >> 31))) {
-        branch(s, &t, a);
+    if (!tp->trap && (form == 3 || (form == 0 && (b >> 31)))) {
+        branch(s, tp, a);
+    }
+    if (unlikely(tp->trap && s->sony && !s->sony->strict)) {
+        SonyTM5 *v = s->sony;
+        uint32_t vec = tp->trap_vec;
+        uint32_t addr = tp->trap_addr;
+        bool in_pool = s->pc >= v->pool_base && s->pc < v->pool_end;
+        uint32_t fault_pc = s->pc;
+        memset(tp, 0, offsetof(Delta, r));
+        s->pending = 0;
+        tm5_alias_valid = 0;
+        if (tm5_commit_snap.valid) {
+            memcpy(s->r, tm5_commit_snap.r, sizeof(s->r));
+            s->initialized = tm5_commit_snap.initialized;
+            s->flags = tm5_commit_snap.flags;
+            s->link = tm5_commit_snap.link;
+            s->link_valid = tm5_commit_snap.link_valid;
+            v->local[0x84] = tm5_commit_snap.local84;
+            v->local[0x85] = tm5_commit_snap.local85;
+            v->local_valid[0x84] = tm5_commit_snap.valid84;
+            v->local_valid[0x85] = tm5_commit_snap.valid85;
+            v->csr[0] = tm5_commit_snap.eflags;
+            v->csr[59] = tm5_commit_snap.from;
+        }
+        uint32_t hw_fault_pc = (fault_pc >= SONY_IRAM && fault_pc < SONY_IRAM + 0x2000) ?
+            (0x04000000U + (fault_pc - SONY_IRAM)) : fault_pc;
+        v->ext[3] = vec;
+        v->ext[59] = in_pool && tm5_commit_snap.valid ? tm5_commit_snap.pc : hw_fault_pc;
+        v->ext[56] = hw_fault_pc >> 3;
+        v->csr[1] = s->flags;
+        v->csr_valid[1] = true;
+        v->cfg[0x08] = addr;
+        v->cfg_valid[0x08] = true;
+        put(s, tp, 48, vec);
+        put(s, tp, 49, 4);
+        tp->pc = 0x11a8a0;
+        commit = false;
     }
 
 publish:
     /* No effect is published before all slots have succeeded. */
     if (s->sony) {
-        sony_publish(s, &t, a, b, c, d, form ? 8 : 16);
+        sony_publish(s, tp, a, b, c, d, form ? 8 : 16, commit);
     }
-    for (i = 0; i < 62; i++) {
-        if (t.writes & (1ULL << i)) {
-            s->r[i] = t.r[i];
-        }
+    uint64_t writes = tp->writes;
+    while (writes) {
+        int r = ctz64(writes);
+        writes &= writes - 1;
+        s->r[r] = tp->r[r];
     }
-    s->initialized |= t.writes;
-    if (t.link_valid) {
-        s->link = t.link;
+    s->initialized |= tp->writes;
+    if (tp->link_valid) {
+        s->link = tp->link;
         s->link_valid = true;
     }
-    s->pc = t.pc;
-    s->steps++;
-    if (t.flags) {
-        s->flags = t.flags;
+    if (s->sony) {
+        tm5_last_pc[tm5_last_pc_idx++ & 15] = s->pc;
     }
-    if (t.store) {
-        s->addr[s->pending] = t.addr;
-        s->missing[s->pending] = t.missing[0];
-        s->value[s->pending++] = t.value;
-        if (t.store64) {
-            s->addr[s->pending] = t.addr + 4;
-            s->missing[s->pending] = t.missing[1];
-            s->value[s->pending++] = t.high;
+    s->pc = tp->pc;
+    if (s->sony && !s->sony->strict && !s->sony->iram_base &&
+        s->pc >= 0x04000000U && s->pc < 0x04002000U) {
+        s->pc = SONY_IRAM + (s->pc - 0x04000000U);
+    }
+    s->steps++;
+    if (tp->flags) {
+        s->flags = tp->flags;
+    }
+    if (tp->store) {
+        s->addr[s->pending] = tp->addr;
+        s->missing[s->pending] = tp->missing[0];
+        s->value[s->pending++] = tp->value;
+        if (tp->store64) {
+            s->addr[s->pending] = tp->addr2 ? tp->addr2 : tp->addr + 4;
+            s->missing[s->pending] = tp->missing[1];
+            s->value[s->pending++] = tp->high;
         }
     }
     if (commit) {
@@ -776,21 +1025,33 @@ publish:
                     finish(s, "vga-store", 2);
                 }
             } else if (s->sony && (s->addr[i] & 0x80000000U)) {
-                QEMU_LOCK_GUARD(&s->sony->guest_lock);
-                g_hash_table_insert(s->sony->guest_words, GUINT_TO_POINTER(s->addr[i]),
-                                    GUINT_TO_POINTER(s->value[i]));
-                gpointer mask = GUINT_TO_POINTER(s->addr[i] + 1);
-                if (s->missing[i]) {
-                    g_hash_table_insert(s->sony->guest_words, mask, GUINT_TO_POINTER(s->missing[i]));
-                } else {
-                    g_hash_table_remove(s->sony->guest_words, mask);
-                }
+                SonyTM5 *v = s->sony;
+                uint32_t off = sony_guest_offset(s->addr[i]);
+                stl_le_p(v->guest_ram + off, s->value[i]);
+                qatomic_set(&v->guest_present[off >> 2], (~s->missing[i]) & 15);
             } else {
                 stl_le_p(s->data + s->addr[i], s->value[i]);
             }
         }
         s->pending = 0;
         s->commits++;
+        tm5_alias_valid = 0;
+        if (s->sony && !s->sony->strict) {
+            SonyTM5 *v = s->sony;
+            tm5_commit_snap.valid = true;
+            tm5_commit_snap.pc = s->pc;
+            memcpy(tm5_commit_snap.r, s->r, sizeof(s->r));
+            tm5_commit_snap.initialized = s->initialized;
+            tm5_commit_snap.flags = s->flags;
+            tm5_commit_snap.link = s->link;
+            tm5_commit_snap.link_valid = s->link_valid;
+            tm5_commit_snap.local84 = v->local[0x84];
+            tm5_commit_snap.local85 = v->local[0x85];
+            tm5_commit_snap.valid84 = v->local_valid[0x84];
+            tm5_commit_snap.valid85 = v->local_valid[0x85];
+            tm5_commit_snap.eflags = v->csr[0];
+            tm5_commit_snap.from = v->csr[59];
+        }
         if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end) {
             SonyTM5 *v = s->sony;
             v->output.ip = s->pc;
@@ -817,6 +1078,37 @@ publish:
             v->lookup.valid = true;
         }
     }
+    if (s->sony && !s->sony->strict && !s->sony->iram_base && s->sony->s49 == 3 &&
+        s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end) {
+        SonyTM5 *v = s->sony;
+        uint32_t prev_pc = tm5_last_pc[(tm5_last_pc_idx - 1) & 15];
+        static uint64_t pool_intr_wait = 0;
+        bool irq_ready = v->smi || (qatomic_read(&v->intr) && (v->csr[0] & 0x200) &&
+                                    !(v->csr[33] & 12));
+        if (!irq_ready) {
+            pool_intr_wait = 0;
+        } else {
+            pool_intr_wait++;
+            bool take_irq = false;
+            if (commit && tp->from && !s->pending && !tp->csr_write &&
+                s->pc != prev_pc + (form ? 8 : 16)) {
+                take_irq = true;
+            } else if (commit && pool_intr_wait >= 50000 &&
+                       !s->pending && !tp->csr_write) {
+                take_irq = true;
+            }
+            if (take_irq) {
+                v->s49 |= v->smi ? 0x40 : 8;
+                v->ext[59] = s->pc;
+                v->ext[56] = prev_pc >> 3;
+                v->csr[1] = s->flags;
+                v->csr_valid[1] = true;
+                s->pc = SONY_IRAM + 0x38;
+                v->smi = false;
+                pool_intr_wait = 0;
+            }
+        }
+    }
     if (s->sony && !s->sony->seeded && (s->pc == 0x11ae10 || s->pc == 0x1167e0 ||
          s->pc == 0xb3c48 || s->pc == 0xed940 || s->pc == 0xb3d30 ||
          s->pc == 0x1258c0)) {
@@ -830,5 +1122,62 @@ publish:
     }
     if (s->pc < s->start || s->pc >= s->end) {
         finish(s, "unmapped", 2);
+    }
+    if (s->sony && !s->sony->strict && tp->config_write && tp->guest == 0x47c &&
+        (tp->fetched & 0x20) && !qatomic_read(&s->sony->intr) && !s->sony->smi) {
+        g_usleep(100);
+        return true;
+    }
+    return tp->out8 || tp->out16 || tp->out32 || tp->in8 || tp->in16 || tp->in32 || tp->pci_write;
+}
+
+void HELPER(bundle)(CPUTM5State *s, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    Delta t;
+    bundle_exec(s, &t, a, b, c, d);
+}
+
+void HELPER(run_sony)(CPUTM5State *s)
+{
+    CPUState *cs = env_cpu(s);
+    uint8_t *code = s->sony->code;
+    Delta t;
+
+    if (unlikely(s->sony->mbr_post_reset)) {
+        SonyTM5 *v = s->sony;
+        v->mbr_post_reset = false;
+        BQL_LOCK_GUARD();
+        cpu_outb(0x20, 0x11); cpu_outb(0x21, 0x08); cpu_outb(0x21, 0x04); cpu_outb(0x21, 0x01);
+        cpu_outb(0xa0, 0x11); cpu_outb(0xa1, 0x70); cpu_outb(0xa1, 0x02); cpu_outb(0xa1, 0x01);
+        cpu_outb(0x21, 0xb8);
+        cpu_outb(0xa1, 0xbf);
+        PCIDevice *ide = pci_find_device(v->pci, 0, PCI_DEVFN(0x10, 0));
+        if (ide) {
+            pci_default_write_config(ide, 0x40, 0x80008000, 4);
+            pci_default_write_config(ide, 0x20, 0x1401, 4);
+            pci_default_write_config(ide, 0x04, 0x0005, 2);
+        }
+    }
+
+    for (unsigned burst = 0; burst < 4096; burst++) {
+        uint32_t pc = s->pc;
+        if (unlikely(pc < s->start || pc + 8 > s->end)) {
+            finish(s, "unmapped", 2);
+        }
+        uint32_t a = ldl_le_p(code + pc);
+        uint32_t b = ldl_le_p(code + pc + 4);
+        uint32_t c = 0, d = 0;
+        if (!(b & 0x60000000U) && pc + 16 <= s->end) {
+            c = ldl_le_p(code + pc + 8);
+            d = ldl_le_p(code + pc + 12);
+        }
+        bool io = bundle_exec(s, &t, a, b, c, d);
+        if (unlikely(io || qatomic_read(&cs->exit_request))) {
+            if (qemu_shutdown_requested_get()) {
+                cs->halted = true;
+                cpu_loop_exit(cs);
+            }
+            break;
+        }
     }
 }
