@@ -4907,7 +4907,7 @@ guest_store_fast:
         put(s, t, d, val);
         return true;
     }
-    if (!v->strict && (op == 0x44 || op == 0x54) && (d == 8 || d == 24) && k >= 1 && k <= 3) {
+    if (!v->strict && (op == 0x44 || op == 0x54) && (d == 8 || d == 24 || d == 25) && k >= 1 && k <= 3) {
         a = reg(s, y);
         n = 1U << (k - 1);
         if (s->pending == TM5_STORES) {
