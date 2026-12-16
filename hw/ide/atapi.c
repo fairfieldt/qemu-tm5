@@ -1132,6 +1132,8 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
         buf[1] = 0x0a;
         buf[2] = 0x01;
         buf[3] = 0x01;
+        buf[5] = 0x14; /* ADR=1, CONTROL=4 (data track) */
+        buf[6] = 0x01; /* first track in last session */
         ide_atapi_cmd_reply(s, 12, max_len);
         break;
     case 2:

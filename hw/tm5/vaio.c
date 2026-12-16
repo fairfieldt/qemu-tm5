@@ -25,6 +25,8 @@
 #include "hw/vaio.h"
 #include "hw/isa/isa.h"
 #include "system/address-spaces.h"
+#include "migration/register.h"
+#include "migration/qemu-file-types.h"
 #include "target/tm5/cpu.h"
 
 typedef struct {
@@ -36,6 +38,8 @@ typedef struct {
     bool send_f1;
     bool no_trace;
     bool no_strict;
+    bool cold_reset;
+    bool no_stock_flash_check;
     char *save_mbr;
     char *load_mbr;
 } SonyMachineState;
@@ -92,6 +96,26 @@ static void set_strict(Object *obj, bool enable, Error **errp)
     ((SonyMachineState *)obj)->no_strict = !enable;
 }
 
+static bool get_cold_reset(Object *obj, Error **errp)
+{
+    return ((SonyMachineState *)obj)->cold_reset;
+}
+
+static void set_cold_reset(Object *obj, bool enable, Error **errp)
+{
+    ((SonyMachineState *)obj)->cold_reset = enable;
+}
+
+static bool get_stock_flash_check(Object *obj, Error **errp)
+{
+    return !((SonyMachineState *)obj)->no_stock_flash_check;
+}
+
+static void set_stock_flash_check(Object *obj, bool enable, Error **errp)
+{
+    ((SonyMachineState *)obj)->no_stock_flash_check = !enable;
+}
+
 static char *get_bundle_limit(Object *obj, Error **errp)
 {
     SonyMachineState *ms = (SonyMachineState *)obj;
@@ -114,6 +138,9 @@ static void vaio_intr(void *opaque, int line, int level)
 {
     SonyTM5 *cpu = opaque;
     qatomic_set(&cpu->intr, level != 0);
+    if (level && first_cpu && first_cpu->halted) {
+        qemu_cpu_kick(first_cpu);
+    }
 }
 
 /* This is the external bus. The recovered CMS implements the integrated
@@ -376,6 +403,43 @@ static void vaio_tm5_a20_write(void *opaque, hwaddr addr, uint64_t val, unsigned
     p->a20 = val & 2;
 }
 
+typedef struct {
+    CPUTM5State *env;
+    VaioPlatformIO *pio;
+} VaioTM5SaveCtx;
+
+static void vaio_tm5_save_state(QEMUFile *f, void *opaque)
+{
+    VaioTM5SaveCtx *ctx = opaque;
+    tm5_save_vmstate(f, ctx->env);
+    qemu_put_byte(f, ctx->pio ? ctx->pio->port61 : 0);
+    qemu_put_byte(f, ctx->pio ? ctx->pio->refresh : 0);
+    qemu_put_byte(f, ctx->pio ? ctx->pio->a20 : 0);
+}
+
+static int vaio_tm5_load_state(QEMUFile *f, void *opaque, int version_id)
+{
+    VaioTM5SaveCtx *ctx = opaque;
+    int rc = tm5_load_vmstate(f, ctx->env);
+    if (rc < 0) {
+        return rc;
+    }
+    uint8_t p61 = qemu_get_byte(f);
+    uint8_t ref = qemu_get_byte(f);
+    uint8_t a20 = qemu_get_byte(f);
+    if (ctx->pio) {
+        ctx->pio->port61 = p61;
+        ctx->pio->refresh = ref;
+        ctx->pio->a20 = a20;
+    }
+    return 0;
+}
+
+static const SaveVMHandlers vaio_tm5_savevm = {
+    .save_state = vaio_tm5_save_state,
+    .load_state = vaio_tm5_load_state,
+};
+
 static const MemoryRegionOps vaio_tm5_a20_ops = {
     .read = vaio_tm5_a20_read,
     .write = vaio_tm5_a20_write,
@@ -472,13 +536,15 @@ static void vaio_init(MachineState *ms)
         error_report("vaio-c1msx needs the four Sony banks via -bios");
         exit(EXIT_FAILURE);
     }
-    sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, image, length);
-    if (strcmp(sha, "17b19a5ec90c75675c1a6fa3cf39b91c"
-                    "160acf1fd1ee91c20a010227b5d85a73")) {
-        error_report("unrecognized Sony flash image");
-        exit(EXIT_FAILURE);
-    }
     SonyMachineState *sms = (SonyMachineState *)ms;
+    if (!sms->no_stock_flash_check) {
+        sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, image, length);
+        if (strcmp(sha, "17b19a5ec90c75675c1a6fa3cf39b91c"
+                        "160acf1fd1ee91c20a010227b5d85a73")) {
+            error_report("unrecognized Sony flash image");
+            exit(EXIT_FAILURE);
+        }
+    }
     s = cpu_env(cpu_create(ms->cpu_type));
     s->sony = g_new0(SonyTM5, 1);
     s->sony->config_override = sms->supplied >= 4;
@@ -493,11 +559,11 @@ static void vaio_init(MachineState *ms)
     if (s->sony->digest) {
         s->sony->path = g_checksum_new(G_CHECKSUM_SHA256);
     }
-    s->start = SONY_CMS;
+    s->start = sms->cold_reset ? 0 : SONY_CMS;
     s->end = SONY_OEM;
-    s->sony->pool_base = SONY_POOL_BASE;
-    s->sony->pool_end = SONY_POOL_END;
-    s->pc = 0x11add0;
+    s->sony->pool_base = sms->cold_reset ? 0x2db000U : SONY_POOL_BASE;
+    s->sony->pool_end = sms->cold_reset ? SONY_OEM : SONY_POOL_END;
+    s->pc = sms->cold_reset ? 0x03ff0000U : 0x11add0U;
     if (sms->bundle_limit_set) {
         s->budget = sms->bundle_limit ? sms->bundle_limit : UINT64_MAX;
     } else {
@@ -511,21 +577,81 @@ static void vaio_init(MachineState *ms)
     s->data = g_malloc0(s->data_len);
     s->rom_len = length;
     s->rom = g_steal_pointer(&image);
-    vaio_member(s->rom + 0x7916c, s->data + 0x46000, 0x7320);
-    vaio_member(s->rom + 0xc0000, s->data + SONY_CMS, SONY_LENGTH);
     code = g_new0(MemoryRegion, 1);
     memory_region_init_ram(code, NULL, "vaio.native", s->end, &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0, code);
     s->sony->code = memory_region_get_ram_ptr(code);
-    memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);
+    if (sms->cold_reset) {
+        SonyTM5 *v = s->sony;
+        v->reset_mode = true;
+        v->reset_selector = 1;
+        if (!v->config_override) {
+            v->config[3] = 0x003e1f5aU;
+        }
+        s->initialized = (1ULL << 63) - 1;
+        s->link = 0;
+        s->link_valid = true;
+        v->csr[0] = 0;
+        v->csr[1] = 0;
+        v->csr[8] = 0x400a;
+        v->csr[35] = 0;
+        v->csr[36] = 0;
+        v->csr[52] = 0;
+        v->csr[59] = 0;
+        v->csr_valid[0] = v->csr_valid[1] = v->csr_valid[8] = true;
+        v->csr_valid[35] = v->csr_valid[36] = v->csr_valid[52] = v->csr_valid[59] = true;
+        v->special[12] = 0;
+        v->special[54] = 6;
+        v->special_valid[12] = v->special_valid[54] = true;
+        v->extra[0] = 0;
+        v->extra_valid[0] = true;
+        v->cfg[0x03] = 0;
+        v->cfg[0x3b] = 0x092266a6U;
+        v->cfg[0x53] = 0;
+        v->cfg[0x59] = 0xbc;
+        v->cfg[0x63] = 0;
+        v->cfg[0x76] = 0;
+        v->cfg_valid[0x03] = v->cfg_valid[0x3b] = v->cfg_valid[0x53] = true;
+        v->cfg_valid[0x59] = v->cfg_valid[0x63] = v->cfg_valid[0x76] = true;
+        v->scratch_valid[0x00] = v->scratch_valid[0x01] = true;
+        v->scratch_valid[0x24] = v->scratch_valid[0x39] = true;
+        v->scratch_valid[0x49] = v->scratch_valid[0x57] = true;
+        v->scratch_valid[0x6f] = v->scratch_valid[0x70] = true;
+        for (unsigned i = 0; i < 32; i++) {
+            v->wide_valid[i] = true;
+        }
+        v->fp_control = 0x37f;
+        v->tags = g_hash_table_new(g_direct_hash, g_direct_equal);
+        vaio_isa_reset(v->isa);
+        vaio_pmu_reset(v->pmu);
+        memcpy(v->cmos + 0x10, vaio_cmos, sizeof(vaio_cmos));
+        static const uint8_t rtc[] = {
+            0x48, 0, 0x15, 0, 1, 0, 3, 0x15, 0x12, 0x26, 0x26
+        };
+        memcpy(v->cmos, rtc, sizeof(rtc));
+        v->cmos[0x0b] = 2;
+        v->cmos[0x0d] = 0x80;
+        memset(v->eeprom, 0xff, sizeof(v->eeprom));
+        v->isa[0x60] = v->isa[0x61] = 0x80;
+        v->isa[0x77] = 0x0c;
+        v->isa[0x78] = 2;
+        v->isa[0x70] = 0x80;
+        memset(v->isa_valid, 1, sizeof(v->isa_valid));
+        memset(v->pmu_valid, 1, sizeof(v->pmu_valid));
+    } else {
+        vaio_member(s->rom + 0x7916c, s->data + 0x46000, 0x7320);
+        vaio_member(s->rom + 0xc0000, s->data + SONY_CMS, SONY_LENGTH);
+        memcpy(s->sony->code + SONY_CMS, s->data + SONY_CMS, SONY_LENGTH);
+    }
     memory_region_set_readonly(code, true);
     ISABus *isa = isa_bus_new(NULL, get_system_memory(), get_system_io(), &error_fatal);
     qemu_irq *i8259 = i8259_init(isa, qemu_allocate_irq(vaio_intr, s->sony, 0));
     isa_bus_register_input_irqs(isa, i8259);
     i8257_dma_init(OBJECT(ms), isa, false);
     vaio_keyboard_init(ms, I8042(isa_create_simple(isa, TYPE_I8042)));
+    VaioPlatformIO *pio = NULL;
     if (!s->sony->strict) {
-        VaioPlatformIO *pio = g_new0(VaioPlatformIO, 1);
+        pio = g_new0(VaioPlatformIO, 1);
         pio->sony = s->sony;
         ISADevice *pit = i8254_pit_init(isa, 0x40, 0, NULL);
         pio->pit = PIT_COMMON(pit);
@@ -547,6 +673,12 @@ static void vaio_init(MachineState *ms)
         memory_region_add_subregion_overlap(get_system_io(), 0x92, &pio->a20_io, 5);
     }
     s->sony->pci = vaio_pci_init(s->sony, !s->sony->strict ? i8259 : NULL);
+    {
+        VaioTM5SaveCtx *sctx = g_new0(VaioTM5SaveCtx, 1);
+        sctx->env = s;
+        sctx->pio = pio;
+        register_savevm_live("vaio-tm5-state", 0, 1, &vaio_tm5_savevm, sctx);
+    }
     if (sms->load_mbr) {
         FILE *fp = fopen(sms->load_mbr, "rb");
         if (!fp) {
@@ -639,7 +771,7 @@ static void vaio_class_init(MachineClass *mc)
     mc->max_cpus = 1;
     mc->block_default_type = IF_IDE;
     mc->no_floppy = true;
-    mc->no_cdrom = true;
+    mc->no_cdrom = false;
     mc->no_parallel = true;
     object_class_property_add_str(OBJECT_CLASS(mc), "native-config",
                                   get_native_config, set_native_config);
@@ -651,6 +783,10 @@ static void vaio_class_init(MachineClass *mc)
                                    get_trace, set_trace);
     object_class_property_add_bool(OBJECT_CLASS(mc), "strict",
                                    get_strict, set_strict);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "cold-reset",
+                                   get_cold_reset, set_cold_reset);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "stock-flash-check",
+                                   get_stock_flash_check, set_stock_flash_check);
     object_class_property_add_str(OBJECT_CLASS(mc), "save-mbr",
                                   get_save_mbr, set_save_mbr);
     object_class_property_add_str(OBJECT_CLASS(mc), "load-mbr",

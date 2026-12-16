@@ -50,8 +50,18 @@ static bool fill(CPUState *cs, vaddr addr, int size, MMUAccessType access,
     return true;
 }
 
-static bool no_work(CPUState *cs)
+static bool tm5_has_work(CPUState *cs)
 {
+    CPUTM5State *s = &TM5_CPU(cs)->env;
+    return s->sony && (qatomic_read(&s->sony->intr) || s->sony->smi);
+}
+
+static bool tm5_exec_halt(CPUState *cs)
+{
+    if (tm5_has_work(cs)) {
+        cs->halted = false;
+        return true;
+    }
     return false;
 }
 
@@ -93,7 +103,7 @@ static ObjectClass *by_name(const char *model)
 }
 
 static const SysemuCPUOps sysops = {
-    .has_work = no_work,
+    .has_work = tm5_has_work,
     .get_phys_addr_debug = physical,
 };
 
@@ -112,7 +122,7 @@ static const TCGCPUOps ops = {
     .tlb_fill = fill,
     .pointer_wrap = cpu_pointer_wrap_uint32,
     .cpu_exec_interrupt = interrupt,
-    .cpu_exec_halt = no_work,
+    .cpu_exec_halt = tm5_exec_halt,
     .cpu_exec_reset = cpu_reset,
     .do_interrupt = no_exception,
 };

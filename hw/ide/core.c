@@ -291,7 +291,7 @@ static void ide_atapi_identify(IDEState *s)
     }
 
 #ifdef USE_DMA_CDROM
-    put_le16(p + 88, 0x3f | (1 << 13)); /* udma5 set and supported */
+    put_le16(p + 88, 0x07 | (1 << 10)); /* udma2 set and supported (UDMA/33) */
 #endif
 
     if (s->wwn) {

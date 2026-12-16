@@ -10,7 +10,7 @@
 OBJECT_DECLARE_CPU_TYPE(TM5CPU, TM5CPUClass, TM5_CPU)
 
 #define TM5_LIMIT 0x200000
-#define TM5_STORES 64
+#define TM5_STORES 256
 #define SONY_IRAM 0x1c0000
 #define SONY_CMS 0x8e000
 #define SONY_OEM 0xeff000
@@ -73,7 +73,7 @@ typedef struct SonyTM5 {
         bool valid, link_valid;
     } lookup;
     bool dispatch_valid;
-    uint32_t csr[64], local[256], irlo, irhi, control, installed;
+    uint32_t csr[64], local[2048], irlo, irhi, control, installed;
     uint32_t dynamic, mode, cfg[256], access[2], s49;
     uint32_t config[6]; /* 045c, 047c, 049c, 04bc, then identity 043c and 041c. */
     bool cfg_valid[256];
@@ -89,7 +89,7 @@ typedef struct SonyTM5 {
     uint8_t speaker, refresh, pit_mode[3], pit_low[3];
     uint32_t pit_reload[3];
     bool rtc_valid;
-    bool csr_valid[64], local_valid[256], irlo_valid, irhi_valid;
+    bool csr_valid[64], local_valid[2048], irlo_valid, irhi_valid;
     bool seeded;
     GChecksum *path;
     bool intr;
@@ -113,6 +113,21 @@ typedef struct SonyTM5 {
     char *save_mbr;
     bool mbr_saved;
     bool mbr_post_reset;
+    bool reset_mode;
+    bool reset_flash_banked;
+    bool reset_entered_cms;
+    uint32_t reset_selector;
+    uint32_t reset_iram_image;
+    uint64_t reset_ticks;
+    uint32_t reset_cfg814;
+    uint32_t reset_cfg834;
+    uint32_t reset_cfg894;
+    uint32_t reset_ctrl74b;
+    uint32_t reset_pc_520c0, reset_pc_520c8;
+    uint32_t reset_pc_55c58, reset_pc_55c60;
+    uint32_t reset_pc_52120, reset_pc_52150;
+    uint32_t reset_pc_57000, reset_pc_57020;
+    uint32_t reset_pc_51840;
 } SonyTM5;
 
 typedef struct CPUArchState {
@@ -122,7 +137,7 @@ typedef struct CPUArchState {
     uint32_t link;
     bool link_valid;
     uint32_t pending, addr[TM5_STORES], value[TM5_STORES];
-    uint8_t missing[TM5_STORES];
+    uint8_t missing[TM5_STORES], pending_mmio[TM5_STORES];
     uint32_t start, end, stop;
     uint64_t budget;
     uint32_t rom_base, rom_len, data_base, data_len;
@@ -142,4 +157,7 @@ struct TM5CPUClass {
 
 void tm5_translate_code(CPUState *cs, TranslationBlock *tb, int *max_insns,
                         vaddr pc, void *host_pc);
+int tm5_daemon_exec(CPUTM5State *s, const uint8_t *code);
+void tm5_save_vmstate(QEMUFile *f, CPUTM5State *s);
+int tm5_load_vmstate(QEMUFile *f, CPUTM5State *s);
 #endif
