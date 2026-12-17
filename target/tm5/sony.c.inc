@@ -2040,9 +2040,17 @@ low_ops:
         put(s, t, d, a);
         compare(s, t, a, 0);
         *has_literal = false;
-    } else if (op == 0x1ba && *has_literal && !slot1) {
-        put(s, t, d, ((reg(s, x) | literal) & 65535) |
+    } else if ((op == 0x1ba || (!v->strict && op == 0x19a)) && *has_literal && !slot1) {
+        a = op == 0x1ba ? (reg(s, x) | literal) : (reg(s, x) ^ literal);
+        put(s, t, d, (a & 65535) |
             (!v->strict && (generated || d < 8) ? sony_keep(s, d, 65535U) : 0));
+        *has_literal = false;
+    } else if (!v->strict && (op == 0x181 || op == 0x199 || op == 0x1a1 || op == 0x1b1) &&
+               *has_literal && !slot1) {
+        a = op == 0x181 ? (reg(s, x) + literal) :
+            op == 0x199 ? (reg(s, x) ^ literal) :
+            op == 0x1a1 ? (reg(s, x) & literal) : (reg(s, x) - literal);
+        put(s, t, d, (a & 255) | ((generated || d < 8) ? sony_keep(s, d, 255U) : 0));
         *has_literal = false;
     } else if ((op == 0x182 || op == 0x1b2) && *has_literal && !slot1) {
         a = op == 0x182 ? reg(s, x) + literal : reg(s, x) - literal;
