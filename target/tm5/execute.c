@@ -859,6 +859,26 @@ static void branch(CPUTM5State *s, Delta *t, uint32_t w)
         if (target & 7) {
             finish(s, "pc-alignment", 2);
         }
+    } else if (s->sony && !s->sony->strict && (w >> 29) == 6 && !(w & 0x00800000U)) {
+        /* FBRCC: branch on x87 FP condition codes (C0=CF, C2=PF, C3=ZF) in fp_status[31:16]. */
+        uint32_t fps = s->sony->fp_status;
+        bool c0 = !!(fps & 0x01000000U);
+        bool c2 = !!(fps & 0x04000000U);
+        bool c3 = !!(fps & 0x40000000U);
+        switch (cc & ~1) {
+        case 2: take = c0; break;        /* #flt / #fge */
+        case 4: take = c3; break;        /* #feq / #fne */
+        case 6: take = c0 || c3; break;  /* #fle / #fgt */
+        case 10: take = c2; break;       /* #fun / #or */
+        default: finish(s, "fbrcc-condition", 2);
+        }
+        if (w & 0x01000000U) {
+            t->from = true;
+        }
+        if (take != !!(cc & 1)) {
+            t->pc = target;
+        }
+        return;
     } else if (s->sony && s->pc >= s->sony->pool_base && s->pc < s->sony->pool_end &&
                ((!s->sony->strict && (w & 0xe1800000) == 0xe1000000) ||
                 (w & 0xfd800000) == 0xe9000000 ||
