@@ -720,7 +720,7 @@ div_shift_ops:
         (s->pc == 0x97500 && w == 0x0380280a) ||
         (s->pc == 0x96bd0 && w == 0x03802895)) {
         uint32_t mask = k == 1 ? 255 : k == 2 ? 65535 : UINT32_MAX;
-        if ((reg(s, y) & mask) >= (reg(s, x) & mask)) {
+        if (v->strict && (reg(s, y) & mask) >= (reg(s, x) & mask)) {
             finish(s, "divide-range", 2);
         }
         return true;
