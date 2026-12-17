@@ -3057,8 +3057,9 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             extern uint32_t tm5_alias_addr[8], tm5_alias_end[8];
             extern uint8_t tm5_alias_valid;
             uint32_t la = reg(s, y);
-            unsigned lsz = ((op & 0xfc4) == 0x1c0) ? (k == 0 ? 2 : k == 1 ? 4 : 8) :
-                                                     (k == 1 ? 2 : k == 2 ? 4 : 8);
+            /* Verified on mmutilse.dll (fadd dword [0x616f13b8] -> FLDP 0x180 k=1):
+             * FLDP/FLDAM use the same shifted k encoding as FILDP/FILDAM (k=1 -> 4B float32, k=2 -> 8B float64). */
+            unsigned lsz = k == 0 ? 2 : k == 1 ? 4 : 8;
             unsigned amask = ((op & 3) << 6) | x;
             unsigned active = amask & tm5_alias_valid;
             for (unsigned sl = 0; sl < 8; sl++) {
@@ -3103,14 +3104,15 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
             return true;
         }
         if (!v->strict && ((op & 0xfc4) == 0x184 || (op & 0xfc4) == 0x1c4 ||
-                           (op & 0xffc) == 0x164 || (op & 0xffc) == 0x16c) && x < 32 &&
-            ((op & 0xffc) == 0x16c || (op & 0xfc4) == 0x1c4 || k >= 1)) {
+                           (op & 0xffc) == 0x164 || (op & 0xffc) == 0x16c) && x < 32) {
             extern uint32_t tm5_alias_addr[8], tm5_alias_end[8];
             extern uint8_t tm5_alias_valid;
             uint32_t la = reg(s, y);
+            /* Verified on mmutilse.dll (FE2S + fstp dword [ecx+0x6170d1bc] -> FSTAM 0x164 k=0):
+             * FSTAM/FSTP encode single (4B) as k=0 and double (8B) as k>=1; FISTAM/FISTP use k=0/1/2 -> 2/4/8B. */
             unsigned nb = ((op & 0xffc) == 0x16c || (op & 0xfc4) == 0x1c4) ?
                           (k == 0 ? 2 : k == 1 ? 4 : 8) :
-                          (k == 1 ? 2 : k == 2 ? 4 : 8);
+                          (k == 0 ? 4 : 8);
             unsigned amask = ((op & 3) << 6) | d;
             unsigned active = amask & tm5_alias_valid;
             for (unsigned sl = 0; sl < 8; sl++) {
