@@ -462,9 +462,9 @@ static bool sony_alu(CPUTM5State *s, Delta *t, uint32_t w, bool slot1,
         t->wide_high = result.high;
         return true;
     }
-    if (slot1 && op == 0xad0 && !k && !x &&
-        ((!v->strict && d < 32 && y < 32) ||
-         ((v->iram_base == 0x2000 || v->iram_base == 0x4000) &&
+    if (slot1 && op == 0xad0 && !k &&
+        ((!v->strict && d < 32 && x < 32 && y < 32) ||
+         (!x && (v->iram_base == 0x2000 || v->iram_base == 0x4000) &&
           d >= 8 && d < 16 && y >= 8 && y < 16))) {
         if (v->strict && !v->wide_valid[y]) {
             finish(s, "wide-input", 2);
