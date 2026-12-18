@@ -3061,14 +3061,16 @@ static bool sony_lsu(CPUTM5State *s, Delta *t, uint32_t w)
         }
         if (!v->strict && ((op & 0xfc4) == 0x180 || (op & 0xfc4) == 0x1c0 ||
                            (op & 0xffc) == 0x160) &&
-            d < 32 && ((op & 0xfc4) == 0x1c0 || (op & 0xffc) == 0x160 || (k >= 1 && k <= 3))) {
+            d < 32) {
             extern uint32_t tm5_alias_addr[8], tm5_alias_end[8];
             extern uint8_t tm5_alias_valid;
             uint32_t la = reg(s, y);
-            /* Verified on mmutilse.dll: FLDP (0x180) uses k=1 -> 4B float32, k=2 -> 8B float64;
+            /* Verified on mmutilse.dll & msoobe.exe:
+             * FLDP (0x180) uses k=0/1 -> 4B float32, k=2 -> 8B float64;
              * FLDAM (0x160) mirrors FSTAM (0x164): k=0 -> 4B float32, k>=1 -> 8B float64;
              * FILDP (0x1c0) uses k=0/1/2 -> 2/4/8B. */
             unsigned lsz = ((op & 0xffc) == 0x160) ? (k == 0 ? 4 : 8)
+                         : ((op & 0xfc4) == 0x180) ? (k <= 1 ? 4 : 8)
                                                    : (k == 0 ? 2 : k == 1 ? 4 : 8);
             unsigned amask = ((op & 3) << 6) | x;
             unsigned active = amask & tm5_alias_valid;
